@@ -14,7 +14,10 @@ type DeskServiceEvents = { moveChanged: (state: PresetMoveState) => void };
 declare class DeskontrolService extends NativeModule<DeskServiceEvents> {
   getMoveState(): Promise<PresetMoveState>;
   acquireUiConnection(): Promise<number | null>;
-  releaseUiConnection(token: number): Promise<void>;
+  scanUi(token: number): Promise<void>;
+  connectUi(token: number, address: string): Promise<void>;
+  writeUiManual(token: number, opcode: number, withResponse: boolean): Promise<void>;
+  closeUi(token: number): Promise<void>;
   prepareNotifications(): Promise<boolean>;
   startPreset(device: string, slot: PresetIndex): Promise<void>;
   stopPreset(): Promise<void>;

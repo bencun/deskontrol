@@ -27,7 +27,10 @@ class DeskPresetWidget : AppWidgetProvider() {
 
   override fun onReceive(context: Context, intent: Intent) {
     when (intent.action) {
-      DeskMoveRuntime.STOP_ACTION -> DeskMoveRuntime.stop(intent.getIntExtra(DeskMoveRuntime.REQUEST_ID, -1))
+      DeskMoveRuntime.STOP_ACTION -> {
+        if (DeskMoveRuntime.request == null) refresh(context)
+        else DeskMoveRuntime.stop(intent.getIntExtra(DeskMoveRuntime.REQUEST_ID, -1))
+      }
       PRESET_ACTION -> {
         if (DeskMoveRuntime.request != null ||
             context.getSystemService(KeyguardManager::class.java).isDeviceLocked) return

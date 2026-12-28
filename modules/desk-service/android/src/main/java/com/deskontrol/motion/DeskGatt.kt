@@ -9,17 +9,22 @@ import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothStatusCodes
 import android.content.Context
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.util.UUID
 
 @SuppressLint("MissingPermission")
-internal class DeskGatt(private val context: Context, private val device: BluetoothDevice) {
+internal class DeskGatt(
+  private val context: Context,
+  private val device: BluetoothDevice,
+  dispatcher: CoroutineDispatcher,
+) {
   private enum class Operation { CONNECT, DISCOVER, READ, WRITE }
   private data class Pending(
     val operation: Operation,
@@ -27,16 +32,19 @@ internal class DeskGatt(private val context: Context, private val device: Blueto
     val result: CompletableDeferred<ByteArray> = CompletableDeferred(),
   )
 
-  private val handler = Handler(Looper.getMainLooper())
-  private var gatt: BluetoothGatt? = null
+  private val callbacks = CoroutineScope(dispatcher)
+  private val clientLock = Any()
+  @Volatile private var gatt: BluetoothGatt? = null
+  private var closingClient: BluetoothGatt? = null
+  private var closed = false
   private var disconnected = false
   private var timedOut = false
   private var pending: Pending? = null
 
   private val callback = object : BluetoothGattCallback() {
     override fun onConnectionStateChange(client: BluetoothGatt, status: Int, newState: Int) {
-      handler.post {
-        if (client !== gatt) return@post
+      callbacks.launch {
+        if (client !== gatt) return@launch
         if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) {
           disconnected = true
           pending?.result?.completeExceptionally(IllegalStateException("The desk's Bluetooth connection closed."))
@@ -47,14 +55,14 @@ internal class DeskGatt(private val context: Context, private val device: Blueto
     }
 
     override fun onServicesDiscovered(client: BluetoothGatt, status: Int) {
-      handler.post { if (client === gatt) complete(Operation.DISCOVER, null, status) }
+      callbacks.launch { if (client === gatt) complete(Operation.DISCOVER, null, status) }
     }
 
     override fun onCharacteristicRead(
       client: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray, status: Int,
     ) {
       val bytes = value.copyOf()
-      handler.post { if (client === gatt) complete(Operation.READ, characteristic.uuid, status, bytes) }
+      callbacks.launch { if (client === gatt) complete(Operation.READ, characteristic.uuid, status, bytes) }
     }
 
     @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
@@ -63,15 +71,23 @@ internal class DeskGatt(private val context: Context, private val device: Blueto
     }
 
     override fun onCharacteristicWrite(client: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
-      handler.post { if (client === gatt) complete(Operation.WRITE, characteristic.uuid, status) }
+      callbacks.launch { if (client === gatt) complete(Operation.WRITE, characteristic.uuid, status) }
     }
   }
 
   @Suppress("DEPRECATION")
   suspend fun open() {
     perform(Operation.CONNECT, timeout = 9_000) {
-      gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
-      gatt != null
+      val client = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+        ?: return@perform false
+      val accepted = synchronized(clientLock) {
+        if (closed) false else {
+          gatt = client
+          true
+        }
+      }
+      if (!accepted) runCatching { client.close() }
+      accepted
     }
     perform(Operation.DISCOVER, timeout = 4_000) { gatt?.discoverServices() == true }
   }
@@ -111,10 +127,28 @@ internal class DeskGatt(private val context: Context, private val device: Blueto
   }
 
   fun close() {
-    val client = gatt ?: return
-    gatt = null
-    runCatching { client.disconnect() }
-    runCatching { client.close() }
+    val client = synchronized(clientLock) {
+      closed = true
+      gatt.also {
+        gatt = null
+        closingClient = it
+      }
+    } ?: return
+    try {
+      runCatching { client.disconnect() }
+      runCatching { client.close() }
+    } finally {
+      synchronized(clientLock) { closingClient = null }
+    }
+  }
+
+  // The watchdog may use this from outside the Bluetooth dispatcher.
+  fun detach(): BluetoothGatt? = synchronized(clientLock) {
+    closed = true
+    (gatt ?: closingClient).also {
+      gatt = null
+      closingClient = null
+    }
   }
 
   private suspend fun perform(

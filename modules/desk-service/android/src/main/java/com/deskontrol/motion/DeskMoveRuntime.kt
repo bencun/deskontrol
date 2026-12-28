@@ -25,8 +25,9 @@ internal object DeskMoveRuntime {
   private var revision = 0
   var request: PresetMove? = null
     private set
-  var uiLease: Int? = null
+  @Volatile var uiLease: Int? = null
     private set
+  private var closeUi: (() -> Unit)? = null
   var cancelled = false
     private set
   var cancelMove: (() -> Unit)? = null
@@ -41,13 +42,17 @@ internal object DeskMoveRuntime {
     "message" to message,
   )
 
-  fun acquireUi(): Int? {
+  fun acquireUi(close: () -> Unit): Int? {
     if (request != null || uiLease != null) return null
+    closeUi = close
     return (++nextId).also { uiLease = it }
   }
 
   fun releaseUi(lease: Int) {
-    if (uiLease == lease) uiLease = null
+    if (uiLease == lease) {
+      closeUi = null
+      uiLease = null
+    }
   }
 
   fun notificationsAvailable(context: Context): Boolean {
@@ -83,6 +88,7 @@ internal object DeskMoveRuntime {
       finish(context, move, "Android could not start the preset move.")
       throw IllegalStateException("Android could not start the preset move.", error)
     }
+    closeUi?.invoke()
   }
 
   fun stop(id: Int? = null) {

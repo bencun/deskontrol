@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState, PermissionsAndroid, Platform } from 'react-native';
-import BleManager, { BleScanMode, BleState, type Peripheral } from 'react-native-ble-manager';
+import BleManager, { BleState, type Peripheral } from 'react-native-ble-manager';
 
 import { DeskMotion, type DeskPosition, type Direction } from './deskMotion';
 import DeskService, { type PresetMoveState } from './deskService';
@@ -29,7 +29,7 @@ type Connection = {
   motion?: DeskMotion;
 };
 
-type Session = { kind: 'preparing' } | { kind: 'scan' } | Connection;
+type Session = { kind: 'preparing' } | { kind: 'scan'; lease: number } | Connection;
 const INITIAL_PRESET_MOVE: PresetMoveState = { revision: -1, active: false, heightCm: null, message: null };
 
 function errorMessage(error: unknown): string {
@@ -119,19 +119,8 @@ export function useDesk() {
     if (session.kind === 'scan' || session.kind === 'connection') {
       if (mounted.current) setStatus({ kind: 'closing' });
       const cleanup = async () => {
-        if (session.kind === 'scan') {
-          await BleManager.stopScan();
-        } else if (session.lease !== undefined) {
-          try {
-            await session.motion?.stop();
-          } finally {
-            try {
-              await BleManager.disconnect(session.id);
-            } finally {
-              await DeskService.releaseUiConnection(session.lease);
-            }
-          }
-        }
+        if (session.kind === 'connection') void session.motion?.stop();
+        if (session.lease !== undefined) await DeskService.closeUi(session.lease);
       };
       cleanupRef.current = cleanup().catch(() => undefined);
       await cleanupRef.current;
@@ -158,12 +147,12 @@ export function useDesk() {
     setMessage(undefined);
 
     try {
-      if (previous?.kind === 'scan') await BleManager.stopScan();
+      if (previous?.kind === 'scan') await DeskService.closeUi(previous.lease);
       if (sessionRef.current !== session) return;
 
       const lease = await DeskService.acquireUiConnection();
       if (sessionRef.current !== session) {
-        if (lease !== null) await DeskService.releaseUiConnection(lease);
+        if (lease !== null) await DeskService.closeUi(lease);
         return;
       }
       if (lease === null) {
@@ -175,7 +164,7 @@ export function useDesk() {
       session.timer = setTimeout(() => {
         if (sessionRef.current === session) void endSession('Connection timed out. Wake the desk and try again.');
       }, 15000);
-      await BleManager.connect(device.id, { autoconnect: false });
+      await DeskService.connectUi(lease, device.id);
       if (sessionRef.current !== session) return;
 
       const services = await BleManager.retrieveServices(device.id);
@@ -201,22 +190,21 @@ export function useDesk() {
         entry.service.toLowerCase() === COMMAND_SERVICE &&
         entry.characteristic.toLowerCase() === COMMAND_CHARACTERISTIC,
       );
-      const write = command?.properties.WriteWithoutResponse ? BleManager.writeWithoutResponse.bind(BleManager)
-        : command?.properties.Write ? BleManager.write.bind(BleManager) : undefined;
+      const withResponse = command?.properties.WriteWithoutResponse ? false : command?.properties.Write ? true : undefined;
       const reference = characteristics.find((entry) =>
         entry.service.toLowerCase() === REFERENCE_SERVICE &&
         entry.characteristic.toLowerCase() === REFERENCE_CHARACTERISTIC,
       );
-      const canUsePresets = Boolean(write && (reference?.properties.Write || reference?.properties.WriteWithoutResponse));
+      const canUsePresets = withResponse !== undefined && Boolean(reference?.properties.Write || reference?.properties.WriteWithoutResponse);
 
-      if (live && write) {
+      if (live && withResponse !== undefined) {
         session.motion = new DeskMotion(
           async () => {
             const position = await readPosition(device.id);
             publishPosition(session, position);
             return position;
           },
-          (value) => write(device.id, COMMAND_SERVICE, COMMAND_CHARACTERISTIC, value),
+          (value) => DeskService.writeUiManual(lease, value[0], withResponse),
           () => foreground.current && focused.current && sessionRef.current === session &&
             AppState.currentState === 'active',
           (notice) => {
@@ -292,11 +280,9 @@ export function useDesk() {
       }),
       BleManager.onStopScan(({ status: scanStatus }) => {
         if (sessionRef.current?.kind !== 'scan') return;
-        sessionRef.current = null;
-        setStatus({ kind: 'idle' });
-        if (scanStatus !== undefined && scanStatus !== 0 && scanStatus !== 10) {
-          setMessage(`Android could not finish the scan (code ${scanStatus}). Try again.`);
-        }
+        const notice = scanStatus !== undefined && scanStatus !== 0 && scanStatus !== 10
+          ? `Android could not finish the scan (code ${scanStatus}). Try again.` : undefined;
+        void endSession(notice);
       }),
       BleManager.onDisconnectPeripheral(({ peripheral }) => {
         const session = sessionRef.current;
@@ -377,10 +363,20 @@ export function useDesk() {
         return;
       }
 
-      activeSession = { kind: 'scan' };
+      const lease = await DeskService.acquireUiConnection();
+      if (sessionRef.current !== preparing || !foreground.current) {
+        if (lease !== null) await DeskService.closeUi(lease);
+        if (sessionRef.current === preparing) await endSession();
+        return;
+      }
+      if (lease === null) {
+        await endSession();
+        return;
+      }
+      activeSession = { kind: 'scan', lease };
       sessionRef.current = activeSession;
       setStatus({ kind: 'scanning' });
-      await BleManager.scan({ seconds: 10, scanMode: BleScanMode.LowLatency });
+      await DeskService.scanUi(lease);
     } catch (error) {
       if (sessionRef.current === activeSession) await endSession(errorMessage(error));
     }

@@ -7,7 +7,9 @@ import android.bluetooth.BluetoothManager
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -17,13 +19,22 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 class DeskMoveService : Service() {
-  private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-  private var running: Job? = null
+  private class ActiveMove(val request: PresetMove, val wakeLock: PowerManager.WakeLock) {
+    val deadline = PresetDeadline()
+    lateinit var job: Job
+    @Volatile var gatt: DeskGatt? = null
+    var result: String? = null
+  }
+
+  private val main = Handler(Looper.getMainLooper())
+  private val bluetooth = Dispatchers.IO.limitedParallelism(1)
+  private val scope = CoroutineScope(SupervisorJob() + bluetooth)
+  private var running: ActiveMove? = null
 
   override fun onBind(intent: Intent?): IBinder? = null
 
@@ -36,6 +47,16 @@ class DeskMoveService : Service() {
       return START_NOT_STICKY
     }
 
+    val wakeLock = getSystemService(PowerManager::class.java)
+      .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Deskontrol:PresetMove")
+      .apply { setReferenceCounted(false) }
+    val active = ActiveMove(move, wakeLock)
+    running = active
+    active.job = scope.launch(start = CoroutineStart.LAZY) { moveDesk(active) }
+    active.job.invokeOnCompletion { finish(active) }
+    active.deadline.start(MOVE_DEADLINE_MS) { finish(active, timedOut = true) }
+    DeskMoveRuntime.cancelMove = { active.job.cancel() }
+
     try {
       DeskMoveRuntime.createChannel(this)
       val notice = notification(move.id)
@@ -45,29 +66,29 @@ class DeskMoveService : Service() {
         startForeground(NOTIFICATION_ID, notice)
       }
     } catch (error: RuntimeException) {
-      val message = error.message ?: "Android could not start the preset move."
-      DeskMoveRuntime.finish(this, move, message)
-      stopSelf()
-      DeskMoveRuntime.showWidgetError(this, move, message)
+      active.result = error.message ?: "Android could not start the preset move."
+      active.job.cancel()
       return START_NOT_STICKY
     }
 
-    val job = scope.launch(start = CoroutineStart.LAZY) { moveDesk(move) }
-    running = job
-    DeskMoveRuntime.cancelMove = { job.cancel() }
-    job.start()
+    if (active.deadline.isFinished) {
+      runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+    } else if (DeskMoveRuntime.cancelled) {
+      active.job.cancel()
+    } else {
+      active.job.start()
+    }
     return START_NOT_STICKY
   }
 
   @SuppressLint("MissingPermission")
-  private suspend fun moveDesk(move: PresetMove) {
-    val wakeLock = getSystemService(PowerManager::class.java)
-      .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Deskontrol:PresetMove")
-    var message: String? = null
+  private suspend fun moveDesk(active: ActiveMove) {
+    val move = active.request
     try {
-      if (DeskMoveRuntime.cancelled) throw CancellationException()
       check(DeskMoveRuntime.notificationsAvailable(this)) { "Enable notifications to use preset moves." }
-      wakeLock.acquire(60_000)
+      active.job.ensureActive()
+      active.wakeLock.acquire(MOVE_DEADLINE_MS + 5_000)
+      active.job.ensureActive()
       val foregroundReleased = withTimeoutOrNull(5_000) {
         while (DeskMoveRuntime.uiLease != null) delay(50)
         true
@@ -78,22 +99,44 @@ class DeskMoveService : Service() {
         "Bluetooth is unavailable."
       }
       check(adapter.isEnabled) { "Turn on Bluetooth to move the desk." }
-      val device = adapter.getRemoteDevice(move.address)
-      message = NativePresetMove.execute(DeskGatt(this, device), move.height) {
-        DeskMoveRuntime.reportHeight(this, move, it)
+      val gatt = DeskGatt(applicationContext, adapter.getRemoteDevice(move.address), bluetooth)
+      active.gatt = gatt
+      active.job.ensureActive()
+      active.result = NativePresetMove.execute(gatt, move.height) { height ->
+        main.post { DeskMoveRuntime.reportHeight(this, move, height) }
       }
-    } catch (_: CancellationException) {
-      // The motion closes GATT and attempts Stop before cancellation leaves it.
+    } catch (error: CancellationException) {
+      throw error
     } catch (error: Exception) {
-      message = error.message ?: "The desk could not move to this preset."
+      active.result = error.message ?: "The desk could not move to this preset."
     } finally {
-      if (wakeLock.isHeld) wakeLock.release()
-      running = null
-      stopForeground(STOP_FOREGROUND_REMOVE)
-      DeskMoveRuntime.finish(this, move, message)
-      stopSelf()
-      DeskMoveRuntime.showWidgetError(this, move, message)
+      releaseWakeLock(active)
     }
+  }
+
+  @SuppressLint("MissingPermission")
+  private fun finish(active: ActiveMove, timedOut: Boolean = false) {
+    if (!active.deadline.finish()) return
+    val result = if (timedOut) "The preset move timed out and was disconnected." else active.result
+    if (timedOut) {
+      active.job.cancel()
+      active.gatt?.detach()?.let { client ->
+        // A blocked BLE call cannot hold up the service or wake lock shutdown.
+        CoroutineScope(Dispatchers.IO).launch { runCatching { client.close() } }
+      }
+    }
+    releaseWakeLock(active)
+    runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+    runCatching { stopSelf() }
+    main.post {
+      if (running === active) running = null
+      DeskMoveRuntime.finish(this, active.request, result)
+      DeskMoveRuntime.showWidgetError(this, active.request, result)
+    }
+  }
+
+  private fun releaseWakeLock(active: ActiveMove) {
+    runCatching { if (active.wakeLock.isHeld) active.wakeLock.release() }
   }
 
   @Suppress("DEPRECATION")
@@ -113,11 +156,12 @@ class DeskMoveService : Service() {
   }
 
   override fun onDestroy() {
-    if (scope.isActive) scope.cancel()
+    scope.cancel()
     super.onDestroy()
   }
 
   private companion object {
     const val NOTIFICATION_ID = 6041
+    const val MOVE_DEADLINE_MS = 60_000L
   }
 }

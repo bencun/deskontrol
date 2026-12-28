@@ -2,7 +2,7 @@
   "expo": {
     "name": "Deskontrol",
     "slug": "deskontrol",
-    "version": "1.4.0",
+    "version": "1.4.1",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "dark",
@@ -17,7 +17,7 @@
       "blockedPermissions": [
         "android.permission.ACCESS_COARSE_LOCATION"
       ],
-      "versionCode": 11
+      "versionCode": 12
     },
     "plugins": [
       [
