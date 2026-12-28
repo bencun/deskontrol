@@ -4,12 +4,21 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to publish
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: apk-release-${{ github.ref }}
+  group: apk-release-${{ inputs.tag || github.ref_name }}
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   release:
@@ -20,6 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ format('refs/tags/{0}', inputs.tag || github.ref_name) }}
           persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -37,7 +47,7 @@ jobs:
           node -e '
             const { expo } = require("./app.json");
             const { version } = require("./package.json");
-            if (version !== expo.version || process.env.GITHUB_REF_NAME !== "v" + expo.version) {
+            if (version !== expo.version || process.env.RELEASE_TAG !== "v" + expo.version) {
               throw new Error("The release tag, app.json, and package.json versions must match.");
             }
           '
@@ -74,7 +84,7 @@ jobs:
           printf '%s' "$DESKONTROL_KEYSTORE_BASE64" | base64 --decode > "$keystore"
 
           apksigner="$ANDROID_HOME/build-tools/37.0.0/apksigner"
-          apk="dist/deskontrol-${GITHUB_REF_NAME#v}.apk"
+          apk="dist/deskontrol-${RELEASE_TAG#v}.apk"
           mkdir -p dist
           "$apksigner" sign --ks "$keystore" --ks-type JKS --ks-key-alias deskontrol \
             --ks-pass env:DESKONTROL_KEYSTORE_PASSWORD --key-pass env:DESKONTROL_KEYSTORE_PASSWORD \
@@ -91,6 +101,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          gh release create "$GITHUB_REF_NAME" "dist/deskontrol-$version.apk" \
-            --verify-tag --title "Deskontrol $version" --generate-notes
+          version="${RELEASE_TAG#v}"
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            echo "$RELEASE_TAG already has a GitHub Release."
+          else
+            gh release create "$RELEASE_TAG" "dist/deskontrol-$version.apk" \
+              --verify-tag --title "Deskontrol $version" --generate-notes
+          fi
