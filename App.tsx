@@ -1,10 +1,11 @@
 import { StatusBar } from 'expo-status-bar';
-import { useState } from 'react';
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { useEffect, useState } from 'react';
+import { ActivityIndicator, AppState, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 
-import type { Direction } from './src/deskMotion';
+import type { Direction, Move } from './src/deskMotion';
 import { deskName } from './src/idasen';
+import { nextPresetConfirmation, type PresetConfirmation, type PresetIndex } from './src/presetConfirmation';
 import { useDesk } from './src/useDesk';
 
 export default function App() {
@@ -19,6 +20,7 @@ export default function App() {
 function DeskScreen() {
   const { status, devices, message, scan, connect, disconnect, movement, startMove, stopMove, presets, savePreset } = useDesk();
   const [showOtherDevices, setShowOtherDevices] = useState(false);
+  const [pendingUpdate, setPendingUpdate] = useState<PresetConfirmation | null>(null);
   const knownDesks = devices.filter(({ likelyDesk }) => likelyDesk);
   const otherDevices = devices.filter(({ likelyDesk }) => !likelyDesk);
   const visibleDevices = showOtherDevices ? [...knownDesks, ...otherDevices] : knownDesks;
@@ -28,6 +30,36 @@ function DeskScreen() {
   const busy = status.kind === 'preparing' || status.kind === 'closing' || connecting;
   const title = connected || connecting ? status.name : 'IDÅSEN';
   const stateLabel = connected ? 'Connected' : connecting ? 'Connecting' : scanning ? 'Scanning' : 'Disconnected';
+
+  useEffect(() => {
+    if (!pendingUpdate) return;
+    const timer = setTimeout(() => setPendingUpdate((current) => current === pendingUpdate ? null : current),
+      Math.max(0, pendingUpdate.expiresAt - performance.now()));
+    return () => clearTimeout(timer);
+  }, [pendingUpdate]);
+
+  useEffect(() => {
+    const blur = AppState.addEventListener('blur', () => setPendingUpdate(null));
+    const state = AppState.addEventListener('change', (next) => {
+      if (next !== 'active') setPendingUpdate(null);
+    });
+    return () => {
+      blur.remove();
+      state.remove();
+    };
+  }, []);
+
+  function moveDesk(move: Move) {
+    setPendingUpdate(null);
+    startMove(move);
+  }
+
+  function pressPresetSave(index: PresetIndex) {
+    if (status.kind !== 'connected' || movement !== null) return;
+    const next = nextPresetConfirmation(pendingUpdate, status.id, index, presets[index], performance.now());
+    setPendingUpdate(next);
+    if (!next) savePreset(index);
+  }
 
   return (
     <SafeAreaView style={styles.screen}>
@@ -58,7 +90,7 @@ function DeskScreen() {
                   accessibilityRole="button"
                   accessibilityLabel={direction === 'up' ? 'Hold to raise desk' : 'Hold to lower desk'}
                   disabled={movement !== null && movement !== direction}
-                  onPressIn={() => startMove(direction)}
+                  onPressIn={() => moveDesk(direction)}
                   onPressOut={() => stopMove(direction)}
                   style={({ pressed }) => [styles.arrow, pressed && styles.pressed]}
                 >
@@ -79,38 +111,50 @@ function DeskScreen() {
               {([0, 1, 2] as const).map((index) => {
                 const height = presets[index];
                 const label = `Preset ${index + 1}`;
+                const disabled = !status.canUsePresets || height === null || movement !== null;
+                const confirming = pendingUpdate?.deskId === status.id && pendingUpdate.index === index;
                 return (
                   <View key={index} style={styles.presetCell}>
                     <Pressable
                       accessibilityRole="button"
-                      disabled={height === null || movement !== null}
+                      disabled={disabled}
                       accessibilityLabel={height === null ? `${label}, empty` : `${label}, ${height.toFixed(1)} centimeters`}
-                      onPress={() => height !== null && startMove(height)}
-                      style={({ pressed }) => [styles.preset, height === null && styles.disabled, pressed && styles.pressed]}
+                      onPress={() => height !== null && moveDesk(height)}
+                      style={({ pressed }) => [styles.preset, disabled && styles.disabled, pressed && styles.pressed]}
                     >
                       <Text style={styles.deviceName}>{label}</Text>
                       <Text style={styles.secondary}>{height === null ? 'Empty' : `${height.toFixed(1)} cm`}</Text>
                     </Pressable>
                     <Pressable
                       accessibilityRole="button"
-                      accessibilityLabel={`Save current height to preset ${index + 1}`}
+                      accessibilityLabel={confirming
+                        ? `Tap again to confirm updating preset ${index + 1}`
+                        : `${height === null ? 'Save' : 'Update'} preset ${index + 1}`}
                       disabled={movement !== null}
-                      onPress={() => savePreset(index)}
+                      onPress={() => pressPresetSave(index)}
                       style={({ pressed }) => [styles.savePreset, pressed && styles.pressed, movement !== null && styles.disabled]}
                     >
-                      <Text style={styles.connect}>{height === null ? 'Save' : 'Update'}</Text>
+                      <Text style={[styles.connect, confirming && styles.confirmUpdate]} accessibilityLiveRegion="polite">
+                        {confirming ? 'Tap again to confirm' : height === null ? 'Save' : 'Update'}
+                      </Text>
                     </Pressable>
                   </View>
                 );
               })}
             </View>
+            {!status.canUsePresets && (
+              <Text style={styles.secondary}>Presets require a desk with direct LINAK height control.</Text>
+            )}
           </View>
         )}
 
         {connected || connecting || scanning ? (
           <Action
             label={scanning ? 'Stop scan' : connecting ? 'Cancel connection' : 'Disconnect'}
-            onPress={disconnect}
+            onPress={() => {
+              setPendingUpdate(null);
+              disconnect();
+            }}
           />
         ) : (
           <Action label="Scan for desk" onPress={scan} busy={busy} />
@@ -148,7 +192,10 @@ function DeskScreen() {
                 accessibilityRole="button"
                 accessibilityLabel={`Connect to ${deskName(device)}${paired ? ', paired in Android' : ''}`}
                 disabled={busy}
-                onPress={() => void connect(device)}
+                  onPress={() => {
+                    setPendingUpdate(null);
+                    void connect(device);
+                  }}
               >
                 <View style={styles.deviceText}>
                   <Text style={styles.deviceName}>{deskName(device)}</Text>
@@ -208,6 +255,7 @@ const styles = StyleSheet.create({
   presetCell: { flex: 1 },
   preset: { minHeight: 66, justifyContent: 'center', padding: 8, borderRadius: 13, backgroundColor: '#25372A' },
   savePreset: { minHeight: 45, alignItems: 'center', justifyContent: 'center' },
+  confirmUpdate: { color: '#FFD4AC', textAlign: 'center' },
   message: { color: '#FFD4AC', lineHeight: 22 },
   devices: { gap: 10 },
   otherDevices: { minHeight: 48, justifyContent: 'center' },

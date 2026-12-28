@@ -5,7 +5,7 @@ import BleManager, { BleScanMode, BleState, type Peripheral } from 'react-native
 import { DeskMotion, type DeskPosition, type Direction, type Move } from './deskMotion';
 import {
   COMMAND_CHARACTERISTIC, COMMAND_SERVICE, decodePosition, deskName,
-  HEIGHT_CHARACTERISTIC, HEIGHT_SERVICE, isDesk,
+  HEIGHT_CHARACTERISTIC, HEIGHT_SERVICE, REFERENCE_CHARACTERISTIC, REFERENCE_SERVICE, isDesk,
 } from './idasen';
 import { EMPTY_PRESETS, readPreferences, writePreferences, type Preferences, type Presets } from './preferences';
 
@@ -14,7 +14,7 @@ type Status =
   | { kind: 'preparing' }
   | { kind: 'scanning' }
   | { kind: 'connecting'; name: string }
-  | { kind: 'connected'; id: string; name: string; heightCm: number; live: boolean; canMove: boolean }
+  | { kind: 'connected'; id: string; name: string; heightCm: number; live: boolean; canMove: boolean; canUsePresets: boolean }
   | { kind: 'closing' };
 
 type Connection = {
@@ -64,6 +64,12 @@ export function useDesk() {
   const foreground = useRef(AppState.currentState !== 'background');
   const focused = useRef(true);
   const autoAttempted = useRef(false);
+
+  const publishPosition = useCallback((session: Connection, position: DeskPosition) => {
+    if (sessionRef.current !== session) return;
+    session.position = position;
+    setStatus((previous) => previous.kind === 'connected' ? { ...previous, heightCm: position.heightCm } : previous);
+  }, []);
 
   const savePreferences = useCallback((next: Preferences) => {
     try {
@@ -167,10 +173,20 @@ export function useDesk() {
       );
       const write = command?.properties.WriteWithoutResponse ? BleManager.writeWithoutResponse.bind(BleManager)
         : command?.properties.Write ? BleManager.write.bind(BleManager) : undefined;
+      const reference = characteristics.find((entry) =>
+        entry.service.toLowerCase() === REFERENCE_SERVICE &&
+        entry.characteristic.toLowerCase() === REFERENCE_CHARACTERISTIC,
+      );
+      const writeReference = reference?.properties.Write ? BleManager.write.bind(BleManager)
+        : reference?.properties.WriteWithoutResponse ? BleManager.writeWithoutResponse.bind(BleManager) : undefined;
 
       if (live && write) {
         session.motion = new DeskMotion(
-          () => readPosition(device.id),
+          async () => {
+            const position = await readPosition(device.id);
+            publishPosition(session, position);
+            return position;
+          },
           (value) => write(device.id, COMMAND_SERVICE, COMMAND_CHARACTERISTIC, value),
           () => foreground.current && focused.current && sessionRef.current === session &&
             AppState.currentState === 'active',
@@ -183,13 +199,14 @@ export function useDesk() {
           () => {
             if (sessionRef.current === session) void endSession('Bluetooth stopped responding. The desk was disconnected.');
           },
+          writeReference && ((value) => writeReference(device.id, REFERENCE_SERVICE, REFERENCE_CHARACTERISTIC, value)),
         );
       }
 
       clearTimeout(session.timer);
       setStatus({
         kind: 'connected', id: device.id, name, heightCm: session.position.heightCm,
-        live, canMove: Boolean(session.motion),
+        live, canMove: Boolean(session.motion), canUsePresets: Boolean(session.motion && writeReference),
       });
       if (prefsRef.current.lastDesk !== device.id) {
         savePreferences({ ...prefsRef.current, lastDesk: device.id });
@@ -197,7 +214,7 @@ export function useDesk() {
     } catch (error) {
       if (sessionRef.current === session) await endSession(`Could not read the desk. ${errorMessage(error)}`);
     }
-  }, [endSession, savePreferences]);
+  }, [endSession, publishPosition, savePreferences]);
 
   useEffect(() => {
     mounted.current = true;
@@ -250,9 +267,8 @@ export function useDesk() {
 
         const position = decodePosition(value);
         if (!position) return;
-        session.position = position;
+        publishPosition(session, position);
         session.motion?.update(position);
-        setStatus((previous) => previous.kind === 'connected' ? { ...previous, heightCm: position.heightCm } : previous);
       }),
       AppState.addEventListener('change', (state) => {
         foreground.current = state === 'active';
@@ -289,7 +305,7 @@ export function useDesk() {
       subscriptions.forEach((subscription) => subscription.remove());
       void endSession();
     };
-  }, [connect, endSession, refreshPairedDesks]);
+  }, [connect, endSession, publishPosition, refreshPairedDesks]);
 
   async function scan() {
     if (sessionRef.current || cleanupRef.current || !foreground.current) return;
@@ -327,9 +343,12 @@ export function useDesk() {
 
   function startMove(move: Move) {
     const session = sessionRef.current;
-    if (session?.kind === 'connection' && session.motion?.start(move)) {
+    if (session?.kind !== 'connection' || !session.motion) return;
+    if (session.motion.start(move)) {
       setMovement(move);
       setMessage(undefined);
+    } else if (typeof move === 'number' && movement === null) {
+      setMessage('Could not move to this preset.');
     }
   }
 

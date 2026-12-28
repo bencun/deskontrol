@@ -23,6 +23,25 @@ function controller({ read = async () => stoppedAt(80), write = async () => {} }
   return { motion, commands, leave: () => { foreground = false; } };
 }
 
+function directController() {
+  const commands = [];
+  const targets = [];
+  const finished = Promise.withResolvers();
+  const firstTarget = Promise.withResolvers();
+  const motion = new DeskMotion(
+    async () => stoppedAt(80),
+    async (command) => { commands.push(command); },
+    () => true,
+    finished.resolve,
+    () => assert.fail('Unexpected stop failure'),
+    async (target) => {
+      targets.push(target);
+      firstTarget.resolve();
+    },
+  );
+  return { motion, commands, targets, finished: finished.promise, firstTarget: firstTarget.promise };
+}
+
 test('releasing an arrow before the initial GATT read prevents any movement', async () => {
   const { promise, resolve } = Promise.withResolvers();
   const { motion, commands } = controller({ read: () => promise });
@@ -57,17 +76,40 @@ test('Stop follows an in-flight write and suppresses future movement writes', as
   assert.deepEqual(commands, [0x46, 0xff]);
 });
 
-for (const [target, command, near, speed] of [[85, 0x47, 84.4, 3.5], [75, 0x46, 75.6, -3.5]]) {
-  test(`preset at ${target} cm uses live height to brake in the direction of travel`, async () => {
-    const { motion, commands } = controller();
-    assert.equal(motion.start(target), true);
-    await delay(0);
-    motion.update({ heightCm: near, speedCmPerSecond: speed });
-    await motion.stop();
-    assert.deepEqual(commands, [command, 0xff]);
-  });
-}
-
 test('decodes signed speed and absolute desk height', () => {
   assert.deepEqual(decodePosition([0xd8, 0x0e, 0x2c, 0xff]), { heightCm: 100, speedCmPerSecond: -2.12 });
+});
+
+test('direct preset sends the saved height on reference input and lets the desk brake', { timeout: 1000 }, async () => {
+  const { motion, commands, targets, finished, firstTarget } = directController();
+  assert.equal(motion.start(76.4), true);
+  await firstTarget;
+  assert.deepEqual(commands, [[0xfe, 0], [0xff, 0]]);
+  assert.deepEqual(targets, [[0xa0, 0x05]]);
+
+  motion.update({ heightCm: 76.4, speedCmPerSecond: -0.5 });
+  await delay(120);
+  assert.ok(targets.length >= 2);
+  assert.ok(targets.every(([low, high]) => low === 0xa0 && high === 0x05));
+  motion.update(stoppedAt(76.4));
+  assert.equal(await finished, undefined);
+  assert.deepEqual(targets.at(-1), [1, 0x80]);
+  assert.deepEqual(commands, [[0xfe, 0], [0xff, 0], [0xff, 0]]);
+});
+
+test('stopping a direct preset aborts reference input and cancels future writes', { timeout: 1000 }, async () => {
+  const { motion, commands, targets, firstTarget } = directController();
+  assert.equal(motion.start(76.4), true);
+  await firstTarget;
+  await motion.stop();
+  await delay(150);
+  assert.deepEqual(targets, [[0xa0, 0x05], [1, 0x80]]);
+  assert.deepEqual(commands, [[0xfe, 0], [0xff, 0], [0xff, 0]]);
+});
+
+test('a direct preset with no reference writer does not start a regular move', async () => {
+  const { motion, commands } = controller();
+  assert.equal(motion.start(76.4), false);
+  await delay(0);
+  assert.deepEqual(commands, []);
 });

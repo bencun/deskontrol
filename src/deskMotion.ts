@@ -2,22 +2,25 @@ export type Direction = 'up' | 'down';
 export type Move = Direction | number;
 export type DeskPosition = { heightCm: number; speedCmPerSecond: number };
 
-const COMMAND = { up: 0x47, down: 0x46, stop: 0xff };
+const COMMAND = { up: 0x47, down: 0x46, stop: 0xff, wake: 0xfe };
 const COMMAND_INTERVAL_MS = 120;
+const REFERENCE_INTERVAL_MS = 100;
+const REFERENCE_POLL_MS = 250;
+const REFERENCE_ABORT = [0x01, 0x80];
 const COMMAND_TIMEOUT_MS = 400;
 const MAX_MOVE_MS = 35_000;
 const STALL_MS = 1_800;
 const SAMPLE_TIMEOUT_MS = 800;
-const POSITION_TOLERANCE_CM = 0.5;
 
 type Motion = {
   direction?: Direction;
-  target?: number;
   startedAt: number;
   progressAt: number;
+  initialHeight?: number;
   bestHeight?: number;
-  command?: Promise<void>;
+  command?: Promise<unknown>;
   timer?: ReturnType<typeof setTimeout>;
+  reference?: { heightCm: number; targetBytes: number[]; write: (value: number[]) => Promise<void>; sent: boolean };
 };
 
 function withTimeout<T>(operation: Promise<T>, timeout: number): Promise<T> {
@@ -40,18 +43,24 @@ export class DeskMotion {
     private readonly canMove: () => boolean,
     private readonly finished: (message?: string) => void,
     private readonly stopFailed: () => void,
+    private readonly writeReference?: (value: number[]) => Promise<void>,
   ) {}
 
   start(move: Move): boolean {
-    if (this.movement || this.stopping || !this.canMove() ||
-        (typeof move === 'number' && !Number.isFinite(move))) return false;
+    if (this.movement || this.stopping || !this.canMove()) return false;
     const now = performance.now();
     const motion: Motion = {
       direction: typeof move === 'string' ? move : undefined,
-      target: typeof move === 'number' ? move : undefined,
       startedAt: now,
       progressAt: now,
     };
+    if (typeof move === 'number') {
+      if (!this.writeReference || !Number.isFinite(move) || move < 62 || move > 127) return false;
+      const travel = Math.round((move - 62) * 100);
+      motion.reference = {
+        heightCm: move, targetBytes: [travel & 0xff, travel >>> 8], write: this.writeReference, sent: false,
+      };
+    }
     this.movement = motion;
     void this.begin(motion);
     return true;
@@ -60,14 +69,15 @@ export class DeskMotion {
   update(position: DeskPosition) {
     this.position = position;
     this.sampleAt = performance.now();
-    const motion = this.movement;
-    if (motion?.target !== undefined && motion.command && this.arrived(motion, position)) {
+    const reference = this.movement?.reference;
+    if (reference?.sent && Math.abs(position.speedCmPerSecond) <= 0.1 &&
+        reference.heightCm.toFixed(1) === position.heightCm.toFixed(1)) {
       void this.stop();
     }
   }
 
   stopManual(direction: Direction) {
-    if (this.movement?.target === undefined && this.movement?.direction === direction) {
+    if (this.movement?.direction === direction && !this.movement.reference) {
       void this.stop();
     }
   }
@@ -92,28 +102,38 @@ export class DeskMotion {
         await this.stop('Wait for the desk to stop before starting another move.');
         return;
       }
-      motion.bestHeight = initial.heightCm;
+      motion.initialHeight = motion.bestHeight = initial.heightCm;
       motion.progressAt = performance.now();
-      if (motion.target !== undefined) {
-        motion.direction = motion.target > initial.heightCm ? 'up' : 'down';
-        if (Math.abs(motion.target - initial.heightCm) <= POSITION_TOLERANCE_CM) {
+      if (motion.reference) {
+        motion.direction = motion.reference.heightCm > initial.heightCm ? 'up' : 'down';
+        if (initial.heightCm === motion.reference.heightCm) {
           await this.stop();
           return;
         }
       }
-      await this.tick(motion);
     } catch {
       if (this.movement === motion) await this.stop('Could not read the desk before moving.');
+      return;
     }
-  }
 
-  private arrived(motion: Motion, position: DeskPosition) {
-    if (motion.target === undefined || !motion.direction) return false;
-    const sign = motion.direction === 'up' ? 1 : -1;
-    const remaining = sign * (motion.target - position.heightCm);
-    // Allow for travel between the last notification and the motor coming to rest.
-    const brakingDistance = Math.min(1, Math.max(0, sign * position.speedCmPerSecond) * 0.2);
-    return remaining <= Math.max(POSITION_TOLERANCE_CM, brakingDistance);
+    if (motion.reference) {
+      try {
+        for (const command of [COMMAND.wake, COMMAND.stop]) {
+          if (this.movement !== motion) return;
+          if (!this.canMove()) {
+            await this.stop();
+            return;
+          }
+          motion.command = withTimeout(this.write([command, 0]), COMMAND_TIMEOUT_MS);
+          await motion.command;
+        }
+      } catch {
+        if (this.movement === motion) await this.stop('Could not initialize direct target movement.');
+        return;
+      }
+      motion.progressAt = performance.now();
+    }
+    await this.tick(motion);
   }
 
   private async tick(motion: Motion) {
@@ -132,22 +152,39 @@ export class DeskMotion {
       motion.progressAt = now;
     }
 
-    if (progress < -0.5 || now - motion.progressAt >= STALL_MS || now - motion.startedAt >= MAX_MOVE_MS ||
-        now - this.sampleAt > SAMPLE_TIMEOUT_MS) {
-      await this.stop('Desk movement stopped. Check the desk before trying again.');
+    const noProgress = now - motion.progressAt >= STALL_MS;
+    const staleHeight = now - this.sampleAt > SAMPLE_TIMEOUT_MS;
+    const awaitingDirectStart = motion.reference && motion.bestHeight === motion.initialHeight;
+    if (progress < -0.5 || noProgress || now - motion.startedAt >= MAX_MOVE_MS ||
+        (staleHeight && !awaitingDirectStart)) {
+      await this.stop(awaitingDirectStart && noProgress
+        ? 'The desk did not move in response to the direct target.'
+        : 'Desk movement stopped. Check the desk before trying again.');
       return;
     }
 
     const sentAt = performance.now();
     try {
-      motion.command = withTimeout(this.write([COMMAND[motion.direction], 0]), COMMAND_TIMEOUT_MS);
+      if (motion.reference) {
+        motion.reference.sent = true;
+        motion.command = withTimeout(motion.reference.write(motion.reference.targetBytes), COMMAND_TIMEOUT_MS);
+      } else {
+        motion.command = withTimeout(this.write([COMMAND[motion.direction], 0]), COMMAND_TIMEOUT_MS);
+      }
       await motion.command;
+      if (motion.reference && this.movement === motion && performance.now() - this.sampleAt >= REFERENCE_POLL_MS) {
+        const readback = withTimeout(this.read(), COMMAND_TIMEOUT_MS);
+        motion.command = readback;
+        const latest = await readback;
+        if (this.movement === motion) this.update(latest);
+      }
     } catch {
       if (this.movement === motion) await this.stop('Lost the Bluetooth connection while moving.');
       return;
     }
     if (this.movement === motion) {
-      motion.timer = setTimeout(() => void this.tick(motion), Math.max(0, COMMAND_INTERVAL_MS - (performance.now() - sentAt)));
+      const interval = motion.reference ? REFERENCE_INTERVAL_MS : COMMAND_INTERVAL_MS;
+      motion.timer = setTimeout(() => void this.tick(motion), Math.max(0, interval - (performance.now() - sentAt)));
     }
   }
 
@@ -155,6 +192,13 @@ export class DeskMotion {
     // Keep Stop behind the last issued write, with a bound on both operations.
     await motion.command?.catch(() => undefined);
     let stopped = true;
+    if (motion.reference?.sent) {
+      try {
+        await withTimeout(motion.reference.write(REFERENCE_ABORT), COMMAND_TIMEOUT_MS);
+      } catch {
+        stopped = false;
+      }
+    }
     if (motion.command) {
       try {
         await withTimeout(this.write([COMMAND.stop, 0]), COMMAND_TIMEOUT_MS);

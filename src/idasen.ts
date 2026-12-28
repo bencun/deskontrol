@@ -6,6 +6,8 @@ export const COMMAND_SERVICE = '99fa0001-338a-1024-8a49-009c0215f78a';
 export const COMMAND_CHARACTERISTIC = '99fa0002-338a-1024-8a49-009c0215f78a';
 export const HEIGHT_SERVICE = '99fa0020-338a-1024-8a49-009c0215f78a';
 export const HEIGHT_CHARACTERISTIC = '99fa0021-338a-1024-8a49-009c0215f78a';
+export const REFERENCE_SERVICE = '99fa0030-338a-1024-8a49-009c0215f78a';
+export const REFERENCE_CHARACTERISTIC = '99fa0031-338a-1024-8a49-009c0215f78a';
 
 export function deskName(device: Peripheral): string {
   return device.advertising.localName || device.name || device.id;
