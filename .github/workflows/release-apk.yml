@@ -1,0 +1,96 @@
+name: Publish Android APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apk-release-${{ github.ref }}
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Check release version
+        run: |
+          node -e '
+            const { expo } = require("./app.json");
+            const { version } = require("./package.json");
+            if (version !== expo.version || process.env.GITHUB_REF_NAME !== "v" + expo.version) {
+              throw new Error("The release tag, app.json, and package.json versions must match.");
+            }
+          '
+
+      - name: Install Android SDK packages
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platform-tools" "platforms;android-37.0" "build-tools;37.0.0" \
+            "ndk;27.1.12297006" "cmake;3.22.1"
+
+      - name: Test and build APK
+        run: |
+          npm ci
+          npm run typecheck
+          npm run lint
+          npm test
+          npx expo prebuild --platform android --no-install
+          cd android
+          ./gradlew :desk-service:testDebugUnitTest :app:assembleRelease
+
+      - name: Sign and verify APK
+        env:
+          DESKONTROL_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          DESKONTROL_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          DESKONTROL_CERT_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          : "${DESKONTROL_KEYSTORE_BASE64:?Missing signing keystore}"
+          : "${DESKONTROL_KEYSTORE_PASSWORD:?Missing keystore password}"
+          : "${DESKONTROL_CERT_SHA256:?Missing signing certificate fingerprint}"
+          umask 077
+          keystore=$(mktemp "$RUNNER_TEMP/deskontrol-release.XXXXXX")
+          trap 'rm -f -- "$keystore"' EXIT
+          printf '%s' "$DESKONTROL_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+
+          apksigner="$ANDROID_HOME/build-tools/37.0.0/apksigner"
+          apk="dist/deskontrol-${GITHUB_REF_NAME#v}.apk"
+          mkdir -p dist
+          "$apksigner" sign --ks "$keystore" --ks-type JKS --ks-key-alias deskontrol \
+            --ks-pass env:DESKONTROL_KEYSTORE_PASSWORD --key-pass env:DESKONTROL_KEYSTORE_PASSWORD \
+            --v4-signing-enabled false --out "$apk" android/app/build/outputs/apk/release/app-release.apk
+          verification=$("$apksigner" verify --verbose --print-certs "$apk")
+          printf '%s\n' "$verification"
+          fingerprint=$(printf '%s\n' "$verification" | sed -nE 's/^.*certificate SHA-256 digest: ([0-9a-f]+)$/\1/p' | sort -u)
+          if [[ "$fingerprint" != "$DESKONTROL_CERT_SHA256" ]]; then
+            echo "APK signer does not match the Deskontrol release certificate."
+            exit 1
+          fi
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          gh release create "$GITHUB_REF_NAME" "dist/deskontrol-$version.apk" \
+            --verify-tag --title "Deskontrol $version" --generate-notes

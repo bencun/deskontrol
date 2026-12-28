@@ -28,6 +28,8 @@ Expo generates the `android/` directory during the build. The native Bluetooth s
 
 ## Build and install an APK
 
+Download the signed APK from [GitHub Releases](https://github.com/bencun/deskontrol/releases) and open it on your phone to install.
+
 Build a release APK with the local debug key and install it on the USB-connected phone.
 
 ```sh
@@ -35,6 +37,8 @@ npm run android:apk
 adb -d install -r android/app/build/outputs/apk/release/app-release.apk
 adb -d shell am start -n com.deskontrol.app/.MainActivity
 ```
+
+To publish a release, update the version in `app.json` and `package.json`, increment `android.versionCode`, and push a matching tag such as `v1.4.2`. GitHub Actions signs and verifies the APK using the repository’s release credentials and attaches it to the tag’s release.
 
 ## Checks
 
