@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 
+import type { Direction } from './src/deskMotion';
 import { deskName } from './src/idasen';
 import { useDesk } from './src/useDesk';
 
@@ -16,7 +17,7 @@ export default function App() {
 }
 
 function DeskScreen() {
-  const { status, devices, message, scan, connect, disconnect } = useDesk();
+  const { status, devices, message, scan, connect, disconnect, movement, startMove, stopMove, presets, savePreset } = useDesk();
   const [showOtherDevices, setShowOtherDevices] = useState(false);
   const knownDesks = devices.filter(({ likelyDesk }) => likelyDesk);
   const otherDevices = devices.filter(({ likelyDesk }) => !likelyDesk);
@@ -47,6 +48,64 @@ function DeskScreen() {
             <Text style={styles.unit}>cm</Text>
           </View>
         </View>
+
+        {connected && status.canMove && (
+          <View style={styles.devices}>
+            <View style={styles.movementRow}>
+              {(['up', 'down'] as const).map((direction: Direction) => (
+                <Pressable
+                  key={direction}
+                  accessibilityRole="button"
+                  accessibilityLabel={direction === 'up' ? 'Hold to raise desk' : 'Hold to lower desk'}
+                  disabled={movement !== null && movement !== direction}
+                  onPressIn={() => startMove(direction)}
+                  onPressOut={() => stopMove(direction)}
+                  style={({ pressed }) => [styles.arrow, pressed && styles.pressed]}
+                >
+                  <Text style={styles.arrowText}>{direction === 'up' ? '↑' : '↓'}</Text>
+                </Pressable>
+              ))}
+              <Pressable
+                accessibilityRole="button"
+                disabled={movement === null}
+                onPress={() => stopMove()}
+                style={({ pressed }) => [styles.stop, movement === null && styles.disabled, pressed && styles.pressed]}
+              >
+                <Text style={styles.stopText}>Stop</Text>
+              </Pressable>
+            </View>
+            <Text style={styles.sectionTitle} accessibilityRole="header">Presets</Text>
+            <View style={styles.movementRow}>
+              {([0, 1, 2] as const).map((index) => {
+                const height = presets[index];
+                const label = `Preset ${index + 1}`;
+                return (
+                  <View key={index} style={styles.presetCell}>
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={height === null || movement !== null}
+                      accessibilityLabel={height === null ? `${label}, empty` : `${label}, ${height.toFixed(1)} centimeters`}
+                      onPress={() => height !== null && startMove(height)}
+                      style={({ pressed }) => [styles.preset, height === null && styles.disabled, pressed && styles.pressed]}
+                    >
+                      <Text style={styles.deviceName}>{label}</Text>
+                      <Text style={styles.secondary}>{height === null ? 'Empty' : `${height.toFixed(1)} cm`}</Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`Save current height to preset ${index + 1}`}
+                      disabled={movement !== null}
+                      onPress={() => savePreset(index)}
+                      style={({ pressed }) => [styles.savePreset, pressed && styles.pressed, movement !== null && styles.disabled]}
+                    >
+                      <Text style={styles.connect}>{height === null ? 'Save' : 'Update'}</Text>
+                    </Pressable>
+                  </View>
+                );
+              })}
+            </View>
+          </View>
+        )}
 
         {connected || connecting || scanning ? (
           <Action
@@ -137,6 +196,18 @@ const styles = StyleSheet.create({
   action: { backgroundColor: '#BBF5A8', borderRadius: 16, alignItems: 'center', justifyContent: 'center', minHeight: 54, padding: 14 },
   actionText: { color: '#16231A', fontSize: 16, fontWeight: '700' },
   pressed: { opacity: 0.75 },
+  disabled: { opacity: 0.55 },
+  movementRow: { flexDirection: 'row', gap: 8 },
+  arrow: {
+    flex: 1, alignItems: 'center', justifyContent: 'center',
+    minHeight: 54, borderRadius: 16, backgroundColor: '#25372A',
+  },
+  arrowText: { color: '#EDF6EC', fontSize: 28, fontWeight: '700' },
+  stop: { flex: 1.15, alignItems: 'center', justifyContent: 'center', minHeight: 54, borderRadius: 16, backgroundColor: '#F6B4AE' },
+  stopText: { color: '#3D1817', fontSize: 16, fontWeight: '700' },
+  presetCell: { flex: 1 },
+  preset: { minHeight: 66, justifyContent: 'center', padding: 8, borderRadius: 13, backgroundColor: '#25372A' },
+  savePreset: { minHeight: 45, alignItems: 'center', justifyContent: 'center' },
   message: { color: '#FFD4AC', lineHeight: 22 },
   devices: { gap: 10 },
   otherDevices: { minHeight: 48, justifyContent: 'center' },

@@ -2,20 +2,30 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState, PermissionsAndroid, Platform } from 'react-native';
 import BleManager, { BleScanMode, BleState, type Peripheral } from 'react-native-ble-manager';
 
-import { decodeHeightCm, deskName, HEIGHT_CHARACTERISTIC, HEIGHT_SERVICE, isDesk } from './idasen';
+import { DeskMotion, type DeskPosition, type Direction, type Move } from './deskMotion';
+import {
+  COMMAND_CHARACTERISTIC, COMMAND_SERVICE, decodePosition, deskName,
+  HEIGHT_CHARACTERISTIC, HEIGHT_SERVICE, isDesk,
+} from './idasen';
+import { EMPTY_PRESETS, readPreferences, writePreferences, type Preferences, type Presets } from './preferences';
 
 type Status =
   | { kind: 'idle' }
   | { kind: 'preparing' }
   | { kind: 'scanning' }
   | { kind: 'connecting'; name: string }
-  | { kind: 'connected'; name: string; heightCm: number; live: boolean }
+  | { kind: 'connected'; id: string; name: string; heightCm: number; live: boolean; canMove: boolean }
   | { kind: 'closing' };
 
-type Session =
-  | { kind: 'preparing' }
-  | { kind: 'scan' }
-  | { kind: 'connection'; id: string; timer?: ReturnType<typeof setTimeout>; heightCm?: number };
+type Connection = {
+  kind: 'connection';
+  id: string;
+  timer?: ReturnType<typeof setTimeout>;
+  position?: DeskPosition;
+  motion?: DeskMotion;
+};
+
+type Session = { kind: 'preparing' } | { kind: 'scan' } | Connection;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -33,53 +43,188 @@ async function requestPermissions(): Promise<void> {
   }
 }
 
+async function readPosition(id: string): Promise<DeskPosition> {
+  const value = await BleManager.read(id, HEIGHT_SERVICE, HEIGHT_CHARACTERISTIC);
+  const position = decodePosition(value);
+  if (!position) throw new Error('The desk returned an invalid height reading.');
+  return position;
+}
+
 export function useDesk() {
   const [status, setStatus] = useState<Status>({ kind: 'idle' });
   const [pairedDevices, setPairedDevices] = useState<Peripheral[]>([]);
   const [discoveredDevices, setDiscoveredDevices] = useState<Peripheral[]>([]);
   const [message, setMessage] = useState<string>();
+  const [movement, setMovement] = useState<Move | null>(null);
+  const [preferences, setPreferences] = useState(readPreferences);
+  const prefsRef = useRef(preferences);
   const sessionRef = useRef<Session | null>(null);
   const cleanupRef = useRef<Promise<void> | null>(null);
   const mounted = useRef(false);
+  const foreground = useRef(AppState.currentState !== 'background');
+  const focused = useRef(true);
+  const autoAttempted = useRef(false);
+
+  const savePreferences = useCallback((next: Preferences) => {
+    try {
+      writePreferences(next);
+      prefsRef.current = next;
+      setPreferences(next);
+    } catch {
+      setMessage('Could not save your desk settings.');
+    }
+  }, []);
 
   const refreshPairedDesks = useCallback(async () => {
     if (Number(Platform.Version) >= 31 &&
-        !await PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT)) {
-      if (mounted.current) setPairedDevices([]);
-      return;
+        !(await PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT))) {
+      if (mounted.current && foreground.current) setPairedDevices([]);
+      return [];
     }
+    if (!mounted.current || !foreground.current) return [];
 
     await BleManager.start({ showAlert: false });
+    if (!mounted.current || !foreground.current) return [];
+
     const paired = await BleManager.getBondedPeripherals();
-    if (mounted.current) setPairedDevices(paired);
+    if (mounted.current && foreground.current) setPairedDevices(paired);
+    return paired;
   }, []);
 
-  const endSession = useCallback(async (message?: string) => {
+  const endSession = useCallback(async (notice?: string) => {
+    if (cleanupRef.current) return cleanupRef.current;
     const session = sessionRef.current;
+    if (!session) return;
     sessionRef.current = null;
 
-    if (session?.kind === 'connection') clearTimeout(session.timer);
+    if (session.kind === 'connection') clearTimeout(session.timer);
 
-    if (session?.kind === 'scan' || session?.kind === 'connection') {
+    if (session.kind === 'scan' || session.kind === 'connection') {
       if (mounted.current) setStatus({ kind: 'closing' });
-      const cleanup = session.kind === 'scan' ? BleManager.stopScan() : BleManager.disconnect(session.id);
-      cleanupRef.current = cleanup.catch(() => undefined);
+      const cleanup = async () => {
+        if (session.kind === 'scan') {
+          await BleManager.stopScan();
+        } else {
+          await session.motion?.stop();
+          await BleManager.disconnect(session.id);
+        }
+      };
+      cleanupRef.current = cleanup().catch(() => undefined);
       await cleanupRef.current;
       cleanupRef.current = null;
     }
 
     if (mounted.current) {
+      setMovement(null);
       setStatus({ kind: 'idle' });
-      setMessage(message);
+      setMessage(notice);
     }
   }, []);
 
+  const connect = useCallback(async (device: Peripheral) => {
+    const previous = sessionRef.current;
+    if (!mounted.current || !foreground.current || (previous && previous.kind !== 'scan') || cleanupRef.current) return;
+
+    autoAttempted.current = true;
+    const name = deskName(device);
+    const session: Connection = { kind: 'connection', id: device.id };
+    sessionRef.current = session;
+    setStatus({ kind: 'connecting', name });
+    setMessage(undefined);
+
+    try {
+      if (previous?.kind === 'scan') await BleManager.stopScan();
+      if (sessionRef.current !== session) return;
+
+      session.timer = setTimeout(() => {
+        if (sessionRef.current === session) void endSession('Connection timed out. Wake the desk and try again.');
+      }, 15000);
+      await BleManager.connect(device.id, { autoconnect: false });
+      if (sessionRef.current !== session) return;
+
+      const services = await BleManager.retrieveServices(device.id);
+      if (sessionRef.current !== session) return;
+      const characteristics = services.characteristics ?? [];
+      const height = characteristics.find((entry) =>
+        entry.service.toLowerCase() === HEIGHT_SERVICE &&
+        entry.characteristic.toLowerCase() === HEIGHT_CHARACTERISTIC,
+      );
+      if (!height) throw new Error('This device does not expose the IDÅSEN height characteristic.');
+
+      const live = Boolean(height.properties.Notify || height.properties.Indicate);
+      if (live) {
+        await BleManager.startNotification(device.id, HEIGHT_SERVICE, HEIGHT_CHARACTERISTIC);
+        if (sessionRef.current !== session) return;
+      }
+
+      const initialPosition = await readPosition(device.id);
+      if (sessionRef.current !== session) return;
+      session.position ??= initialPosition;
+
+      const command = characteristics.find((entry) =>
+        entry.service.toLowerCase() === COMMAND_SERVICE &&
+        entry.characteristic.toLowerCase() === COMMAND_CHARACTERISTIC,
+      );
+      const write = command?.properties.WriteWithoutResponse ? BleManager.writeWithoutResponse.bind(BleManager)
+        : command?.properties.Write ? BleManager.write.bind(BleManager) : undefined;
+
+      if (live && write) {
+        session.motion = new DeskMotion(
+          () => readPosition(device.id),
+          (value) => write(device.id, COMMAND_SERVICE, COMMAND_CHARACTERISTIC, value),
+          () => foreground.current && focused.current && sessionRef.current === session &&
+            AppState.currentState === 'active',
+          (notice) => {
+            if (sessionRef.current === session) {
+              setMovement(null);
+              if (notice) setMessage(notice);
+            }
+          },
+          () => {
+            if (sessionRef.current === session) void endSession('Bluetooth stopped responding. The desk was disconnected.');
+          },
+        );
+      }
+
+      clearTimeout(session.timer);
+      setStatus({
+        kind: 'connected', id: device.id, name, heightCm: session.position.heightCm,
+        live, canMove: Boolean(session.motion),
+      });
+      if (prefsRef.current.lastDesk !== device.id) {
+        savePreferences({ ...prefsRef.current, lastDesk: device.id });
+      }
+    } catch (error) {
+      if (sessionRef.current === session) await endSession(`Could not read the desk. ${errorMessage(error)}`);
+    }
+  }, [endSession, savePreferences]);
+
   useEffect(() => {
     mounted.current = true;
+    let checkingPaired = false;
+
+    async function activate() {
+      if (checkingPaired || !foreground.current || sessionRef.current) return;
+      checkingPaired = true;
+      try {
+        await cleanupRef.current;
+        if (!mounted.current || !foreground.current || sessionRef.current) return;
+        const paired = await refreshPairedDesks();
+        if (!mounted.current || !foreground.current || sessionRef.current || autoAttempted.current) return;
+        const candidates = paired.filter(isDesk);
+        const desk = paired.find((device) => device.id === prefsRef.current.lastDesk) ??
+          (candidates.length === 1 ? candidates[0] : undefined);
+        if (desk) void connect(desk);
+      } catch {
+        // A later foreground entry or a manual scan can retry the lookup.
+      } finally {
+        checkingPaired = false;
+      }
+    }
+
     const subscriptions = [
       BleManager.onDiscoverPeripheral((device) => {
         if (sessionRef.current?.kind !== 'scan' || device.advertising.isConnectable === false) return;
-
         setDiscoveredDevices((old) => old.some(({ id }) => id === device.id)
           ? old.map((entry) => entry.id === device.id ? device : entry)
           : [...old, device]);
@@ -103,38 +248,51 @@ export function useDesk() {
         if (session?.kind !== 'connection' || peripheral !== session.id ||
             service.toLowerCase() !== HEIGHT_SERVICE || characteristic.toLowerCase() !== HEIGHT_CHARACTERISTIC) return;
 
-        const heightCm = decodeHeightCm(value);
-        if (heightCm === null) return;
-        session.heightCm = heightCm;
-        setStatus((previous) => previous.kind === 'connected' ? { ...previous, heightCm } : previous);
+        const position = decodePosition(value);
+        if (!position) return;
+        session.position = position;
+        session.motion?.update(position);
+        setStatus((previous) => previous.kind === 'connected' ? { ...previous, heightCm: position.heightCm } : previous);
       }),
       AppState.addEventListener('change', (state) => {
-        if (state === 'active' && !sessionRef.current) {
-          void refreshPairedDesks().catch(() => undefined);
-        } else if (state !== 'active' && sessionRef.current && sessionRef.current.kind !== 'preparing') {
-          void endSession();
+        foreground.current = state === 'active';
+        if (foreground.current) {
+          void activate();
+        } else {
+          autoAttempted.current = false;
+          // Keep the permission prompt intact. No scan or connection runs in this phase.
+          if (sessionRef.current?.kind !== 'preparing') void endSession();
         }
       }),
+      AppState.addEventListener('blur', () => {
+        focused.current = false;
+        const session = sessionRef.current;
+        if (session?.kind === 'connection') void session.motion?.stop();
+      }),
+      AppState.addEventListener('focus', () => {
+        focused.current = true;
+      }),
       BleManager.onDidUpdateState(({ state }) => {
-        if (state === BleState.On && !sessionRef.current) {
-          void refreshPairedDesks().catch(() => undefined);
+        if (state === BleState.On) {
+          void activate();
         } else if (state === BleState.Off) {
+          if (sessionRef.current?.kind !== 'preparing') void endSession();
           setPairedDevices([]);
           setDiscoveredDevices([]);
         }
       }),
     ];
-    void refreshPairedDesks().catch(() => undefined);
+    void activate();
 
     return () => {
       mounted.current = false;
       subscriptions.forEach((subscription) => subscription.remove());
       void endSession();
     };
-  }, [endSession, refreshPairedDesks]);
+  }, [connect, endSession, refreshPairedDesks]);
 
   async function scan() {
-    if (sessionRef.current || cleanupRef.current) return;
+    if (sessionRef.current || cleanupRef.current || !foreground.current) return;
 
     const preparing: Session = { kind: 'preparing' };
     sessionRef.current = preparing;
@@ -153,7 +311,7 @@ export function useDesk() {
       if (bluetoothState !== BleState.On) throw new Error('Turn on Bluetooth, then scan again.');
       await refreshPairedDesks();
       if (sessionRef.current !== preparing) return;
-      if (AppState.currentState === 'background') {
+      if (!foreground.current) {
         await endSession();
         return;
       }
@@ -167,52 +325,30 @@ export function useDesk() {
     }
   }
 
-  async function connect(device: Peripheral) {
-    const previous = sessionRef.current;
-    if ((previous && previous.kind !== 'scan') || cleanupRef.current) return;
-
-    const name = deskName(device);
-    const session: Extract<Session, { kind: 'connection' }> = {
-      kind: 'connection', id: device.id,
-    };
-    sessionRef.current = session;
-    setStatus({ kind: 'connecting', name });
-    setMessage(undefined);
-
-    try {
-      if (previous?.kind === 'scan') await BleManager.stopScan();
-      if (sessionRef.current !== session) return;
-
-      session.timer = setTimeout(() => {
-        if (sessionRef.current === session) void endSession('Connection timed out. Wake the desk and try again.');
-      }, 15000);
-      await BleManager.connect(device.id, { autoconnect: false });
-      if (sessionRef.current !== session) return;
-
-      const services = await BleManager.retrieveServices(device.id);
-      if (sessionRef.current !== session) return;
-      const characteristic = services.characteristics?.find((entry) =>
-        entry.service.toLowerCase() === HEIGHT_SERVICE &&
-        entry.characteristic.toLowerCase() === HEIGHT_CHARACTERISTIC,
-      );
-      if (!characteristic) throw new Error('This device does not expose the IDÅSEN height characteristic.');
-
-      const live = Boolean(characteristic.properties.Notify || characteristic.properties.Indicate);
-      if (live) {
-        await BleManager.startNotification(device.id, HEIGHT_SERVICE, HEIGHT_CHARACTERISTIC);
-        if (sessionRef.current !== session) return;
-      }
-
-      const firstReading = await BleManager.read(device.id, HEIGHT_SERVICE, HEIGHT_CHARACTERISTIC);
-      if (sessionRef.current !== session) return;
-      const heightCm = decodeHeightCm(firstReading);
-      if (heightCm === null) throw new Error('The desk returned an invalid height reading.');
-
-      clearTimeout(session.timer);
-      setStatus({ kind: 'connected', name, heightCm: session.heightCm ?? heightCm, live });
-    } catch (error) {
-      if (sessionRef.current === session) await endSession(`Could not read the desk. ${errorMessage(error)}`);
+  function startMove(move: Move) {
+    const session = sessionRef.current;
+    if (session?.kind === 'connection' && session.motion?.start(move)) {
+      setMovement(move);
+      setMessage(undefined);
     }
+  }
+
+  function stopMove(direction?: Direction) {
+    const session = sessionRef.current;
+    if (session?.kind !== 'connection') return;
+    if (direction) session.motion?.stopManual(direction);
+    else void session.motion?.stop();
+  }
+
+  function savePreset(index: 0 | 1 | 2) {
+    const session = sessionRef.current;
+    if (session?.kind !== 'connection' || !session.position || movement !== null ||
+        Math.abs(session.position.speedCmPerSecond) > 0.1) return;
+    const previous = prefsRef.current;
+    const presets: Presets = [...(previous.presets[session.id] ?? EMPTY_PRESETS)];
+    presets[index] = session.position.heightCm;
+    setMessage(undefined);
+    savePreferences({ ...previous, presets: { ...previous.presets, [session.id]: presets } });
   }
 
   const devices = [
@@ -225,6 +361,10 @@ export function useDesk() {
       .filter((device) => !pairedDevices.some((paired) => paired.id === device.id))
       .map((device) => ({ device, paired: false, likelyDesk: isDesk(device) })),
   ];
+  const presets = status.kind === 'connected' ? preferences.presets[status.id] ?? EMPTY_PRESETS : EMPTY_PRESETS;
 
-  return { status, devices, message, scan, connect, disconnect: () => endSession() };
+  return {
+    status, devices, message, scan, connect, disconnect: () => endSession(),
+    movement, startMove, stopMove, presets, savePreset,
+  };
 }
