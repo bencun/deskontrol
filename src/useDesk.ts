@@ -2,12 +2,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState, PermissionsAndroid, Platform } from 'react-native';
 import BleManager, { BleScanMode, BleState, type Peripheral } from 'react-native-ble-manager';
 
-import { DeskMotion, type DeskPosition, type Direction, type Move } from './deskMotion';
+import { DeskMotion, type DeskPosition, type Direction } from './deskMotion';
+import DeskService, { type PresetMoveState } from './deskService';
 import {
   COMMAND_CHARACTERISTIC, COMMAND_SERVICE, decodePosition, deskName,
   HEIGHT_CHARACTERISTIC, HEIGHT_SERVICE, REFERENCE_CHARACTERISTIC, REFERENCE_SERVICE, isDesk,
 } from './idasen';
 import { EMPTY_PRESETS, readPreferences, writePreferences, type Preferences, type Presets } from './preferences';
+import type { PresetIndex } from './presetConfirmation';
 
 type Status =
   | { kind: 'idle' }
@@ -20,12 +22,14 @@ type Status =
 type Connection = {
   kind: 'connection';
   id: string;
+  lease?: number;
   timer?: ReturnType<typeof setTimeout>;
   position?: DeskPosition;
   motion?: DeskMotion;
 };
 
 type Session = { kind: 'preparing' } | { kind: 'scan' } | Connection;
+const INITIAL_PRESET_MOVE: PresetMoveState = { revision: -1, active: false, heightCm: null, message: null };
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -55,7 +59,8 @@ export function useDesk() {
   const [pairedDevices, setPairedDevices] = useState<Peripheral[]>([]);
   const [discoveredDevices, setDiscoveredDevices] = useState<Peripheral[]>([]);
   const [message, setMessage] = useState<string>();
-  const [movement, setMovement] = useState<Move | null>(null);
+  const [movement, setMovement] = useState<Direction | null>(null);
+  const [presetMove, setPresetMove] = useState(INITIAL_PRESET_MOVE);
   const [preferences, setPreferences] = useState(readPreferences);
   const prefsRef = useRef(preferences);
   const sessionRef = useRef<Session | null>(null);
@@ -64,6 +69,8 @@ export function useDesk() {
   const foreground = useRef(AppState.currentState !== 'background');
   const focused = useRef(true);
   const autoAttempted = useRef(false);
+  const presetMoveRef = useRef(INITIAL_PRESET_MOVE);
+  const startingPreset = useRef(false);
 
   const publishPosition = useCallback((session: Connection, position: DeskPosition) => {
     if (sessionRef.current !== session) return;
@@ -76,6 +83,7 @@ export function useDesk() {
       writePreferences(next);
       prefsRef.current = next;
       setPreferences(next);
+      void DeskService.refreshWidget().catch(() => undefined);
     } catch {
       setMessage('Could not save your desk settings.');
     }
@@ -110,9 +118,16 @@ export function useDesk() {
       const cleanup = async () => {
         if (session.kind === 'scan') {
           await BleManager.stopScan();
-        } else {
-          await session.motion?.stop();
-          await BleManager.disconnect(session.id);
+        } else if (session.lease !== undefined) {
+          try {
+            await session.motion?.stop();
+          } finally {
+            try {
+              await BleManager.disconnect(session.id);
+            } finally {
+              await DeskService.releaseUiConnection(session.lease);
+            }
+          }
         }
       };
       cleanupRef.current = cleanup().catch(() => undefined);
@@ -129,7 +144,8 @@ export function useDesk() {
 
   const connect = useCallback(async (device: Peripheral) => {
     const previous = sessionRef.current;
-    if (!mounted.current || !foreground.current || (previous && previous.kind !== 'scan') || cleanupRef.current) return;
+    if (!mounted.current || !foreground.current || presetMoveRef.current.active ||
+        (previous && previous.kind !== 'scan') || cleanupRef.current) return;
 
     autoAttempted.current = true;
     const name = deskName(device);
@@ -141,6 +157,17 @@ export function useDesk() {
     try {
       if (previous?.kind === 'scan') await BleManager.stopScan();
       if (sessionRef.current !== session) return;
+
+      const lease = await DeskService.acquireUiConnection();
+      if (sessionRef.current !== session) {
+        if (lease !== null) await DeskService.releaseUiConnection(lease);
+        return;
+      }
+      if (lease === null) {
+        await endSession();
+        return;
+      }
+      session.lease = lease;
 
       session.timer = setTimeout(() => {
         if (sessionRef.current === session) void endSession('Connection timed out. Wake the desk and try again.');
@@ -177,8 +204,7 @@ export function useDesk() {
         entry.service.toLowerCase() === REFERENCE_SERVICE &&
         entry.characteristic.toLowerCase() === REFERENCE_CHARACTERISTIC,
       );
-      const writeReference = reference?.properties.Write ? BleManager.write.bind(BleManager)
-        : reference?.properties.WriteWithoutResponse ? BleManager.writeWithoutResponse.bind(BleManager) : undefined;
+      const canUsePresets = Boolean(write && (reference?.properties.Write || reference?.properties.WriteWithoutResponse));
 
       if (live && write) {
         session.motion = new DeskMotion(
@@ -199,14 +225,13 @@ export function useDesk() {
           () => {
             if (sessionRef.current === session) void endSession('Bluetooth stopped responding. The desk was disconnected.');
           },
-          writeReference && ((value) => writeReference(device.id, REFERENCE_SERVICE, REFERENCE_CHARACTERISTIC, value)),
         );
       }
 
       clearTimeout(session.timer);
       setStatus({
         kind: 'connected', id: device.id, name, heightCm: session.position.heightCm,
-        live, canMove: Boolean(session.motion), canUsePresets: Boolean(session.motion && writeReference),
+        live, canMove: Boolean(session.motion), canUsePresets,
       });
       if (prefsRef.current.lastDesk !== device.id) {
         savePreferences({ ...prefsRef.current, lastDesk: device.id });
@@ -221,13 +246,14 @@ export function useDesk() {
     let checkingPaired = false;
 
     async function activate() {
-      if (checkingPaired || !foreground.current || sessionRef.current) return;
+      if (checkingPaired || !foreground.current || sessionRef.current || presetMoveRef.current.active) return;
       checkingPaired = true;
       try {
         await cleanupRef.current;
-        if (!mounted.current || !foreground.current || sessionRef.current) return;
+        if (!mounted.current || !foreground.current || sessionRef.current || presetMoveRef.current.active) return;
         const paired = await refreshPairedDesks();
-        if (!mounted.current || !foreground.current || sessionRef.current || autoAttempted.current) return;
+        if (!mounted.current || !foreground.current || sessionRef.current ||
+            autoAttempted.current || presetMoveRef.current.active) return;
         const candidates = paired.filter(isDesk);
         const desk = paired.find((device) => device.id === prefsRef.current.lastDesk) ??
           (candidates.length === 1 ? candidates[0] : undefined);
@@ -239,7 +265,22 @@ export function useDesk() {
       }
     }
 
+    function observePreset(next: PresetMoveState) {
+      if (!mounted.current || next.revision <= presetMoveRef.current.revision) return;
+      const wasActive = presetMoveRef.current.active;
+      presetMoveRef.current = next;
+      setPresetMove(next);
+      if (next.active && !wasActive) {
+        setMessage(undefined);
+        void endSession();
+      } else if (!next.active && wasActive) {
+        autoAttempted.current = false;
+        void activate();
+      }
+    }
+
     const subscriptions = [
+      DeskService.addListener('moveChanged', observePreset),
       BleManager.onDiscoverPeripheral((device) => {
         if (sessionRef.current?.kind !== 'scan' || device.advertising.isConnectable === false) return;
         setDiscoveredDevices((old) => old.some(({ id }) => id === device.id)
@@ -298,7 +339,8 @@ export function useDesk() {
         }
       }),
     ];
-    void activate();
+    void DeskService.getMoveState().then(observePreset).catch(() => undefined).finally(activate);
+    void DeskService.refreshWidget().catch(() => undefined);
 
     return () => {
       mounted.current = false;
@@ -308,7 +350,7 @@ export function useDesk() {
   }, [connect, endSession, publishPosition, refreshPairedDesks]);
 
   async function scan() {
-    if (sessionRef.current || cleanupRef.current || !foreground.current) return;
+    if (sessionRef.current || cleanupRef.current || !foreground.current || presetMoveRef.current.active) return;
 
     const preparing: Session = { kind: 'preparing' };
     sessionRef.current = preparing;
@@ -341,18 +383,45 @@ export function useDesk() {
     }
   }
 
-  function startMove(move: Move) {
+  function startMove(move: Direction) {
     const session = sessionRef.current;
-    if (session?.kind !== 'connection' || !session.motion) return;
+    if (session?.kind !== 'connection' || !session.motion || presetMoveRef.current.active || startingPreset.current) return;
     if (session.motion.start(move)) {
       setMovement(move);
       setMessage(undefined);
-    } else if (typeof move === 'number' && movement === null) {
-      setMessage('Could not move to this preset.');
+    }
+  }
+
+  async function startPreset(index: PresetIndex) {
+    const session = sessionRef.current;
+    if (session?.kind !== 'connection' || movement !== null || !foreground.current ||
+        presetMoveRef.current.active || startingPreset.current || prefsRef.current.presets[session.id]?.[index] == null) return;
+    startingPreset.current = true;
+    setMessage(undefined);
+    try {
+      let notifications = await DeskService.prepareNotifications();
+      if (!notifications && Number(Platform.Version) >= 33) {
+        await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS);
+        notifications = await DeskService.prepareNotifications();
+      }
+      if (!notifications) throw new Error('Allow Deskontrol notifications in Android settings to use Stop during preset moves.');
+      if (sessionRef.current !== session || !foreground.current) {
+        if (mounted.current) setMessage('Notifications are enabled. Tap the preset again to move the desk.');
+        return;
+      }
+      await DeskService.startPreset(session.id, index);
+    } catch (error) {
+      if (mounted.current) setMessage(errorMessage(error));
+    } finally {
+      startingPreset.current = false;
     }
   }
 
   function stopMove(direction?: Direction) {
+    if (!direction && presetMoveRef.current.active) {
+      void DeskService.stopPreset().catch((error) => setMessage(errorMessage(error)));
+      return;
+    }
     const session = sessionRef.current;
     if (session?.kind !== 'connection') return;
     if (direction) session.motion?.stopManual(direction);
@@ -362,6 +431,7 @@ export function useDesk() {
   function savePreset(index: 0 | 1 | 2) {
     const session = sessionRef.current;
     if (session?.kind !== 'connection' || !session.position || movement !== null ||
+        presetMoveRef.current.active || startingPreset.current ||
         Math.abs(session.position.speedCmPerSecond) > 0.1) return;
     const previous = prefsRef.current;
     const presets: Presets = [...(previous.presets[session.id] ?? EMPTY_PRESETS)];
@@ -383,7 +453,7 @@ export function useDesk() {
   const presets = status.kind === 'connected' ? preferences.presets[status.id] ?? EMPTY_PRESETS : EMPTY_PRESETS;
 
   return {
-    status, devices, message, scan, connect, disconnect: () => endSession(),
-    movement, startMove, stopMove, presets, savePreset,
+    status, devices, message: message ?? presetMove.message, scan, connect, disconnect: () => endSession(),
+    movement, presetMove, startMove, startPreset, stopMove, presets, savePreset,
   };
 }

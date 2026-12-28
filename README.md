@@ -11,4 +11,6 @@ adb -d install -r android/app/build/outputs/apk/release/app-release.apk
 adb -d shell am start -n com.deskontrol.app/.MainActivity
 ```
 
-Open the app to connect to a paired desk, or tap **Scan for desk**. Hold ↑/↓ to move, then tap **Save** under a preset to store the current height. Tap a preset to return to it, or tap **Update** twice within five seconds to overwrite it. Verify that **Stop**, releasing an arrow, and leaving the app all stop movement.
+Open the app to connect to a paired desk, or tap **Scan for desk**. Hold ↑/↓ to move and tap **Save** to store the height. Tap **Update** twice within five seconds to overwrite a preset.
+
+Long-press the Android home screen, choose **Widgets**, and add **Deskontrol**. Allow Deskontrol notifications when prompted. A preset move can finish after you leave the app. Tap **Stop** in the notification to cancel it. Releasing an arrow or leaving the app ends manual movement.

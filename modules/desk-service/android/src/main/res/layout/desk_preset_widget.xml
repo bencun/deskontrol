@@ -1,0 +1,24 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+  android:layout_width="match_parent"
+  android:layout_height="match_parent"
+  android:orientation="horizontal"
+  android:gravity="center_vertical"
+  android:background="@drawable/desk_widget_panel"
+  android:paddingStart="6dp"
+  android:paddingEnd="6dp">
+
+  <TextView
+    android:id="@+id/desk_widget_preset_one"
+    style="@style/DeskontrolWidgetPreset"
+    android:text="Preset 1"
+    android:layout_marginEnd="5dp" />
+  <TextView
+    android:id="@+id/desk_widget_preset_two"
+    style="@style/DeskontrolWidgetPreset"
+    android:text="Preset 2"
+    android:layout_marginEnd="5dp" />
+  <TextView
+    android:id="@+id/desk_widget_preset_three"
+    style="@style/DeskontrolWidgetPreset"
+    android:text="Preset 3" />
+</LinearLayout>

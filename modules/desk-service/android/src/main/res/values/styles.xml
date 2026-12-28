@@ -1,0 +1,12 @@
+<resources>
+  <style name="DeskontrolWidgetPreset">
+    <item name="android:layout_width">0dp</item>
+    <item name="android:layout_height">48dp</item>
+    <item name="android:layout_weight">1</item>
+    <item name="android:background">@drawable/desk_widget_button</item>
+    <item name="android:gravity">center</item>
+    <item name="android:textColor">#EDF6EC</item>
+    <item name="android:textSize">13sp</item>
+    <item name="android:maxLines">2</item>
+  </style>
+</resources>

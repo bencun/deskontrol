@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react';
 import { ActivityIndicator, AppState, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 
-import type { Direction, Move } from './src/deskMotion';
+import type { Direction } from './src/deskMotion';
 import { deskName } from './src/idasen';
 import { nextPresetConfirmation, type PresetConfirmation, type PresetIndex } from './src/presetConfirmation';
 import { useDesk } from './src/useDesk';
@@ -18,7 +18,7 @@ export default function App() {
 }
 
 function DeskScreen() {
-  const { status, devices, message, scan, connect, disconnect, movement, startMove, stopMove, presets, savePreset } = useDesk();
+  const { status, devices, message, scan, connect, disconnect, movement, presetMove, startMove, startPreset, stopMove, presets, savePreset } = useDesk();
   const [showOtherDevices, setShowOtherDevices] = useState(false);
   const [pendingUpdate, setPendingUpdate] = useState<PresetConfirmation | null>(null);
   const knownDesks = devices.filter(({ likelyDesk }) => likelyDesk);
@@ -29,7 +29,8 @@ function DeskScreen() {
   const connecting = status.kind === 'connecting';
   const busy = status.kind === 'preparing' || status.kind === 'closing' || connecting;
   const title = connected || connecting ? status.name : 'IDÅSEN';
-  const stateLabel = connected ? 'Connected' : connecting ? 'Connecting' : scanning ? 'Scanning' : 'Disconnected';
+  const stateLabel = presetMove.active ? 'Moving' : connected ? 'Connected' : connecting ? 'Connecting' : scanning ? 'Scanning' : 'Disconnected';
+  const height = presetMove.active ? presetMove.heightCm : connected ? status.heightCm : null;
 
   useEffect(() => {
     if (!pendingUpdate) return;
@@ -49,7 +50,7 @@ function DeskScreen() {
     };
   }, []);
 
-  function moveDesk(move: Move) {
+  function moveDesk(move: Direction) {
     setPendingUpdate(null);
     startMove(move);
   }
@@ -67,23 +68,23 @@ function DeskScreen() {
         <View style={styles.header}>
           <Text style={styles.brand}>Deskontrol</Text>
           <View style={styles.status}>
-            <View style={[styles.dot, connected && styles.connectedDot]} />
+            <View style={[styles.dot, (connected || presetMove.active) && styles.connectedDot]} />
             <Text style={styles.statusText}>{stateLabel}</Text>
           </View>
         </View>
 
         <View style={styles.heightCard}>
           <Text style={styles.title} accessibilityRole="header">{title}</Text>
-          <Text style={styles.secondary}>{connected && status.live ? 'Live height' : 'Desk height'}</Text>
-          <View style={styles.readout} accessible accessibilityLabel={connected ? `${status.heightCm.toFixed(1)} centimeters` : 'Height unavailable'}>
-            <Text style={styles.height}>{connected ? status.heightCm.toFixed(1) : '—'}</Text>
+          <Text style={styles.secondary}>{presetMove.active || (connected && status.live) ? 'Live height' : 'Desk height'}</Text>
+          <View style={styles.readout} accessible accessibilityLabel={height === null ? 'Height unavailable' : `${height.toFixed(1)} centimeters`}>
+            <Text style={styles.height}>{height === null ? '—' : height.toFixed(1)}</Text>
             <Text style={styles.unit}>cm</Text>
           </View>
         </View>
 
-        {connected && status.canMove && (
+        {!presetMove.active && connected && (status.canMove || status.canUsePresets) && (
           <View style={styles.devices}>
-            <View style={styles.movementRow}>
+            {status.canMove && <View style={styles.movementRow}>
               {(['up', 'down'] as const).map((direction: Direction) => (
                 <Pressable
                   key={direction}
@@ -105,7 +106,7 @@ function DeskScreen() {
               >
                 <Text style={styles.stopText}>Stop</Text>
               </Pressable>
-            </View>
+            </View>}
             <Text style={styles.sectionTitle} accessibilityRole="header">Presets</Text>
             <View style={styles.movementRow}>
               {([0, 1, 2] as const).map((index) => {
@@ -119,7 +120,10 @@ function DeskScreen() {
                       accessibilityRole="button"
                       disabled={disabled}
                       accessibilityLabel={height === null ? `${label}, empty` : `${label}, ${height.toFixed(1)} centimeters`}
-                      onPress={() => height !== null && moveDesk(height)}
+                      onPress={() => {
+                        setPendingUpdate(null);
+                        void startPreset(index);
+                      }}
                       style={({ pressed }) => [styles.preset, disabled && styles.disabled, pressed && styles.pressed]}
                     >
                       <Text style={styles.deviceName}>{label}</Text>
@@ -148,7 +152,9 @@ function DeskScreen() {
           </View>
         )}
 
-        {connected || connecting || scanning ? (
+        {presetMove.active ? (
+          <Action label="Stop" onPress={() => stopMove()} />
+        ) : connected || connecting || scanning ? (
           <Action
             label={scanning ? 'Stop scan' : connecting ? 'Cancel connection' : 'Disconnect'}
             onPress={() => {
@@ -162,7 +168,7 @@ function DeskScreen() {
 
         {message && <Text style={styles.message} accessibilityLiveRegion="polite">{message}</Text>}
 
-        {!connected && !connecting && (
+        {!presetMove.active && !connected && !connecting && (
           <View style={styles.devices}>
             {knownDesks.length > 0 ? (
               <Text style={styles.sectionTitle} accessibilityRole="header">Desks</Text>
