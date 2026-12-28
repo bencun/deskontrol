@@ -11,8 +11,15 @@ expo-env.d.ts
 
 # Native
 .kotlin/
+.gradle/
+.idea/
+local.properties
 *.orig.*
+*.apk
+*.aab
+*.idsig
 *.jks
+*.keystore
 *.p8
 *.p12
 *.key
@@ -31,7 +38,9 @@ yarn-error.*
 *.pem
 
 # local env files
-.env*.local
+.env
+.env.*
+!.env.example
 
 # typescript
 *.tsbuildinfo
