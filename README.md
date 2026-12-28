@@ -11,6 +11,6 @@ adb -d install -r android/app/build/outputs/apk/release/app-release.apk
 adb -d shell am start -n com.deskontrol.app/.MainActivity
 ```
 
-Open the app to connect to a paired desk, or tap **Scan for desk**. Hold ↑/↓ to move and tap **Save** to store the height. Tap **Update** twice within five seconds to overwrite a preset.
+Open the app to connect to a paired desk, or tap **Scan for desk**. Hold ↑/↓ to move and tap **Save** to store the height. Tap **Update** twice within five seconds to overwrite a profile's height. Use **Rename profiles** to change the labels in the app and widget.
 
-Long-press the Android home screen, choose **Widgets**, and add **Deskontrol**. Allow Deskontrol notifications when prompted. A preset move can finish after you leave the app. Tap **Stop** in the notification to cancel it. Releasing an arrow or leaving the app ends manual movement.
+Long-press the Android home screen, choose **Widgets**, and add **Deskontrol**. Allow Deskontrol notifications when prompted. A profile move can finish after you leave the app. Tap **Stop** in the widget or notification to cancel it. Releasing an arrow or leaving the app ends manual movement.

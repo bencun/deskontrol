@@ -1,11 +1,12 @@
 import { StatusBar } from 'expo-status-bar';
 import { useEffect, useState } from 'react';
-import { ActivityIndicator, AppState, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, AppState, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 
 import type { Direction } from './src/deskMotion';
 import { deskName } from './src/idasen';
 import { nextPresetConfirmation, type PresetConfirmation, type PresetIndex } from './src/presetConfirmation';
+import { DEFAULT_PROFILE_NAMES, PROFILE_NAME_MAX_LENGTH, PROFILE_SLOTS, type ProfileNames } from './src/profileNames';
 import { useDesk } from './src/useDesk';
 
 export default function App() {
@@ -18,9 +19,13 @@ export default function App() {
 }
 
 function DeskScreen() {
-  const { status, devices, message, scan, connect, disconnect, movement, presetMove, startMove, startPreset, stopMove, presets, savePreset } = useDesk();
+  const {
+    status, devices, message, scan, connect, disconnect, movement, presetMove,
+    startMove, startPreset, stopMove, presets, savePreset, profileNames, saveProfileNames,
+  } = useDesk();
   const [showOtherDevices, setShowOtherDevices] = useState(false);
   const [pendingUpdate, setPendingUpdate] = useState<PresetConfirmation | null>(null);
+  const [nameDraft, setNameDraft] = useState<ProfileNames | null>(null);
   const knownDesks = devices.filter(({ likelyDesk }) => likelyDesk);
   const otherDevices = devices.filter(({ likelyDesk }) => !likelyDesk);
   const visibleDevices = showOtherDevices ? [...knownDesks, ...otherDevices] : knownDesks;
@@ -64,7 +69,7 @@ function DeskScreen() {
 
   return (
     <SafeAreaView style={styles.screen}>
-      <ScrollView contentContainerStyle={styles.content}>
+      <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
         <View style={styles.header}>
           <Text style={styles.brand}>Deskontrol</Text>
           <View style={styles.status}>
@@ -107,11 +112,11 @@ function DeskScreen() {
                 <Text style={styles.stopText}>Stop</Text>
               </Pressable>
             </View>}
-            <Text style={styles.sectionTitle} accessibilityRole="header">Presets</Text>
+            <Text style={styles.sectionTitle} accessibilityRole="header">Profiles</Text>
             <View style={styles.movementRow}>
-              {([0, 1, 2] as const).map((index) => {
+              {PROFILE_SLOTS.map((index) => {
                 const height = presets[index];
-                const label = `Preset ${index + 1}`;
+                const label = profileNames[index];
                 const disabled = !status.canUsePresets || height === null || movement !== null;
                 const confirming = pendingUpdate?.deskId === status.id && pendingUpdate.index === index;
                 return (
@@ -126,14 +131,14 @@ function DeskScreen() {
                       }}
                       style={({ pressed }) => [styles.preset, disabled && styles.disabled, pressed && styles.pressed]}
                     >
-                      <Text style={styles.deviceName}>{label}</Text>
+                      <Text style={styles.deviceName} numberOfLines={2}>{label}</Text>
                       <Text style={styles.secondary}>{height === null ? 'Empty' : `${height.toFixed(1)} cm`}</Text>
                     </Pressable>
                     <Pressable
                       accessibilityRole="button"
                       accessibilityLabel={confirming
-                        ? `Tap again to confirm updating preset ${index + 1}`
-                        : `${height === null ? 'Save' : 'Update'} preset ${index + 1}`}
+                        ? `Tap again to confirm updating ${label}`
+                        : `${height === null ? 'Save' : 'Update'} ${label}`}
                       disabled={movement !== null}
                       onPress={() => pressPresetSave(index)}
                       style={({ pressed }) => [styles.savePreset, pressed && styles.pressed, movement !== null && styles.disabled]}
@@ -147,10 +152,62 @@ function DeskScreen() {
               })}
             </View>
             {!status.canUsePresets && (
-              <Text style={styles.secondary}>Presets require a desk with direct LINAK height control.</Text>
+              <Text style={styles.secondary}>Profiles require a desk with direct LINAK height control.</Text>
             )}
           </View>
         )}
+
+        {!presetMove.active && (nameDraft ? (
+          <View style={styles.nameEditor}>
+            <Text style={styles.sectionTitle} accessibilityRole="header">Rename profiles</Text>
+            {PROFILE_SLOTS.map((slot) => (
+              <TextInput
+                key={slot}
+                accessibilityLabel={`Profile ${slot + 1} name`}
+                autoCapitalize="words"
+                maxLength={PROFILE_NAME_MAX_LENGTH}
+                placeholder={DEFAULT_PROFILE_NAMES[slot]}
+                placeholderTextColor="#A3B5A7"
+                style={styles.nameInput}
+                underlineColorAndroid="transparent"
+                value={nameDraft[slot]}
+                onChangeText={(name) => {
+                  setNameDraft((draft) => {
+                    if (!draft) return null;
+                    const next: ProfileNames = [...draft];
+                    next[slot] = name;
+                    return next;
+                  });
+                }}
+              />
+            ))}
+            <View style={styles.editorActions}>
+              <Pressable accessibilityRole="button" onPress={() => setNameDraft(null)} style={styles.nameAction}>
+                <Text style={styles.secondary}>Cancel</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => {
+                  if (saveProfileNames(nameDraft)) setNameDraft(null);
+                }}
+                style={styles.nameAction}
+              >
+                <Text style={styles.connect}>Save names</Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : (
+          <Pressable
+            accessibilityRole="button"
+            style={styles.renameButton}
+            onPress={() => {
+              setPendingUpdate(null);
+              setNameDraft([...profileNames]);
+            }}
+          >
+            <Text style={styles.connect}>Rename profiles</Text>
+          </Pressable>
+        ))}
 
         {presetMove.active ? (
           <Action label="Stop" onPress={() => stopMove()} />
@@ -262,6 +319,14 @@ const styles = StyleSheet.create({
   preset: { minHeight: 66, justifyContent: 'center', padding: 8, borderRadius: 13, backgroundColor: '#25372A' },
   savePreset: { minHeight: 45, alignItems: 'center', justifyContent: 'center' },
   confirmUpdate: { color: '#FFD4AC', textAlign: 'center' },
+  renameButton: { minHeight: 44, alignSelf: 'flex-start', justifyContent: 'center' },
+  nameEditor: { padding: 14, gap: 8, borderRadius: 16, backgroundColor: '#1C2820' },
+  nameInput: {
+    minHeight: 48, borderRadius: 10, borderWidth: 1, borderColor: '#314237',
+    paddingHorizontal: 12, color: '#EDF6EC', fontSize: 16,
+  },
+  editorActions: { flexDirection: 'row', justifyContent: 'flex-end' },
+  nameAction: { paddingHorizontal: 12, minHeight: 48, justifyContent: 'center' },
   message: { color: '#FFD4AC', lineHeight: 22 },
   devices: { gap: 10 },
   otherDevices: { minHeight: 48, justifyContent: 'center' },

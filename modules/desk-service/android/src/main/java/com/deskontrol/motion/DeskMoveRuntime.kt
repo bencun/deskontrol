@@ -85,8 +85,9 @@ internal object DeskMoveRuntime {
     }
   }
 
-  fun stop() {
-    if (request == null) return
+  fun stop(id: Int? = null) {
+    val active = request ?: return
+    if (id != null && id != active.id) return
     cancelled = true
     cancelMove?.invoke()
   }

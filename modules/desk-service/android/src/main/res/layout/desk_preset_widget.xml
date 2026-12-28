@@ -10,15 +10,15 @@
   <TextView
     android:id="@+id/desk_widget_preset_one"
     style="@style/DeskontrolWidgetPreset"
-    android:text="Preset 1"
+    android:text="@string/profile_sitting"
     android:layout_marginEnd="5dp" />
   <TextView
     android:id="@+id/desk_widget_preset_two"
     style="@style/DeskontrolWidgetPreset"
-    android:text="Preset 2"
+    android:text="@string/profile_standing"
     android:layout_marginEnd="5dp" />
   <TextView
     android:id="@+id/desk_widget_preset_three"
     style="@style/DeskontrolWidgetPreset"
-    android:text="Preset 3" />
+    android:text="@string/profile_custom" />
 </LinearLayout>

@@ -18,7 +18,7 @@ class DeskPresetWidget : AppWidgetProvider() {
 
   override fun onReceive(context: Context, intent: Intent) {
     when (intent.action) {
-      DeskMoveRuntime.STOP_ACTION -> DeskMoveRuntime.stop()
+      DeskMoveRuntime.STOP_ACTION -> DeskMoveRuntime.stop(intent.getIntExtra(DeskMoveRuntime.REQUEST_ID, -1))
       PRESET_ACTION -> {
         if (DeskMoveRuntime.request != null ||
             context.getSystemService(KeyguardManager::class.java).isDeviceLocked) return
@@ -50,8 +50,9 @@ class DeskPresetWidget : AppWidgetProvider() {
       if (ids.isNotEmpty()) manager.updateAppWidget(ids, views(context))
     }
 
-    fun stopIntent(context: Context): PendingIntent = PendingIntent.getBroadcast(
-      context, 10, Intent(context, DeskPresetWidget::class.java).setAction(DeskMoveRuntime.STOP_ACTION), INTENT_FLAGS,
+    fun stopIntent(context: Context, moveId: Int): PendingIntent = PendingIntent.getBroadcast(
+      context, moveId, Intent(context, DeskPresetWidget::class.java).setAction(DeskMoveRuntime.STOP_ACTION)
+        .putExtra(DeskMoveRuntime.REQUEST_ID, moveId), INTENT_FLAGS,
     )
 
     fun openIntent(context: Context): PendingIntent? =
@@ -62,15 +63,22 @@ class DeskPresetWidget : AppWidgetProvider() {
     private fun views(context: Context): RemoteViews {
       val prefs = SavedPresets(context)
       val move = DeskMoveRuntime.request
+      if (move != null) {
+        return RemoteViews(context.packageName, R.layout.desk_preset_widget_moving).apply {
+          val label = context.getString(R.string.profile_moving_to, prefs.profileName(move.slot))
+          setTextViewText(R.id.desk_widget_destination, label)
+          setOnClickPendingIntent(R.id.desk_widget_stop, stopIntent(context, move.id))
+        }
+      }
+
       return RemoteViews(context.packageName, R.layout.desk_preset_widget).apply {
         buttons.forEachIndexed { index, id ->
           val saved = prefs.lastDesk?.let { prefs.height(it, index) }
-          val moving = move?.slot == index
-          val enabled = move == null && saved != null
-          val label = if (moving) "Moving" else "Preset ${index + 1}"
+          val enabled = saved != null
+          val label = prefs.profileName(index)
           setTextViewText(id, label)
           setContentDescription(id, label)
-          setTextColor(id, Color.parseColor(if (enabled || moving) "#EDF6EC" else "#A3B5A7"))
+          setTextColor(id, Color.parseColor(if (enabled) "#EDF6EC" else "#A3B5A7"))
           setBoolean(id, "setEnabled", enabled)
           val action = if (enabled) PendingIntent.getBroadcast(
             context, index, Intent(context, DeskPresetWidget::class.java).setAction(PRESET_ACTION)

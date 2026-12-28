@@ -38,7 +38,7 @@ class DeskMoveService : Service() {
 
     try {
       DeskMoveRuntime.createChannel(this)
-      val notice = notification()
+      val notice = notification(move.id)
       if (Build.VERSION.SDK_INT >= 29) {
         startForeground(NOTIFICATION_ID, notice, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
       } else {
@@ -97,7 +97,7 @@ class DeskMoveService : Service() {
   }
 
   @Suppress("DEPRECATION")
-  private fun notification(): Notification {
+  private fun notification(moveId: Int): Notification {
     val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, DeskMoveRuntime.CHANNEL_ID)
       else Notification.Builder(this).setPriority(Notification.PRIORITY_LOW)
     return builder
@@ -105,7 +105,7 @@ class DeskMoveService : Service() {
       .setContentTitle("Moving desk")
       .setContentText("Tap Stop to cancel the preset move.")
       .setContentIntent(DeskPresetWidget.openIntent(this))
-      .addAction(Notification.Action.Builder(null, "Stop", DeskPresetWidget.stopIntent(this)).build())
+      .addAction(Notification.Action.Builder(null, getString(R.string.profile_stop), DeskPresetWidget.stopIntent(this, moveId)).build())
       .setOnlyAlertOnce(true)
       .setOngoing(true)
       .setVisibility(Notification.VISIBILITY_PRIVATE)

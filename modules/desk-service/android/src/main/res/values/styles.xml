@@ -8,5 +8,8 @@
     <item name="android:textColor">#EDF6EC</item>
     <item name="android:textSize">13sp</item>
     <item name="android:maxLines">2</item>
+    <item name="android:ellipsize">end</item>
+    <item name="android:paddingStart">4dp</item>
+    <item name="android:paddingEnd">4dp</item>
   </style>
 </resources>

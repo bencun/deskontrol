@@ -1,0 +1,7 @@
+<resources>
+  <string name="profile_sitting">Sitting</string>
+  <string name="profile_standing">Standing</string>
+  <string name="profile_custom">Custom</string>
+  <string name="profile_moving_to">Moving to %1$s</string>
+  <string name="profile_stop">Stop</string>
+</resources>

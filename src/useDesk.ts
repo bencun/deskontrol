@@ -10,6 +10,7 @@ import {
 } from './idasen';
 import { EMPTY_PRESETS, readPreferences, writePreferences, type Preferences, type Presets } from './preferences';
 import type { PresetIndex } from './presetConfirmation';
+import { readProfileNames, type ProfileNames } from './profileNames';
 
 type Status =
   | { kind: 'idle' }
@@ -84,8 +85,10 @@ export function useDesk() {
       prefsRef.current = next;
       setPreferences(next);
       void DeskService.refreshWidget().catch(() => undefined);
+      return true;
     } catch {
       setMessage('Could not save your desk settings.');
+      return false;
     }
   }, []);
 
@@ -455,5 +458,8 @@ export function useDesk() {
   return {
     status, devices, message: message ?? presetMove.message, scan, connect, disconnect: () => endSession(),
     movement, presetMove, startMove, startPreset, stopMove, presets, savePreset,
+    profileNames: preferences.profileNames,
+    saveProfileNames: (names: ProfileNames) =>
+      savePreferences({ ...prefsRef.current, profileNames: readProfileNames(names) }),
   };
 }
