@@ -2,8 +2,9 @@
   android:initialLayout="@layout/desk_preset_widget"
   android:minWidth="220dp"
   android:minHeight="48dp"
+  android:minResizeWidth="144dp"
   android:targetCellWidth="4"
   android:targetCellHeight="1"
-  android:resizeMode="none"
+  android:resizeMode="horizontal"
   android:updatePeriodMillis="0"
   android:widgetCategory="home_screen" />
